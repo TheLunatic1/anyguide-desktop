@@ -56,6 +56,12 @@ pub struct Window {
 }
 
 impl Window {
+    /// The window handle, for `vision`.
+    pub fn handle(&self) -> Result<HWND> {
+        let handle = self.element.get_native_window_handle();
+        Ok(handle.context("the window has no handle")?.into())
+    }
+
     pub fn app(&self) -> App {
         App {
             exe: self.exe.clone(),
