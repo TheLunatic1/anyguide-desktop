@@ -17,10 +17,13 @@ struct Fake {
 }
 
 impl Model for Fake {
-    fn next(&mut self, results: &[ToolResult], _stop: &AtomicBool) -> Result<Reply> {
+    fn ask(&mut self, _stop: &AtomicBool) -> Result<Reply> {
+        self.replies.pop_front().context("no more replies")
+    }
+
+    fn add(&mut self, results: &[ToolResult]) {
         let results = results.iter().map(|r| (r.text.clone(), r.failed));
         self.results.extend(results);
-        self.replies.pop_front().context("no more replies")
     }
 }
 
@@ -62,7 +65,8 @@ fn play(
         tool()
     };
     let answer = work(model, &mut call, stop, &mut |e| events.push(e));
-    (answer.unwrap(), events, used)
+    let answer = answer.unwrap().unwrap_or("declined".into());
+    (answer, events, used)
 }
 
 #[test]
@@ -109,15 +113,18 @@ fn stop_comes_before_the_next_model_call() {
 fn stop_comes_before_the_next_tool() {
     struct StopsMeanwhile<'a>(&'a AtomicBool);
     impl Model for StopsMeanwhile<'_> {
-        fn next(&mut self, _: &[ToolResult], _: &AtomicBool) -> Result<Reply> {
+        fn ask(&mut self, _: &AtomicBool) -> Result<Reply> {
             self.0.store(true, Ordering::Relaxed);
             Ok(calls(&["press"]))
+        }
+        fn add(&mut self, results: &[ToolResult]) {
+            assert!(results[0].text.contains("stopped"));
         }
     }
     let stop = AtomicBool::new(false);
     let mut call = |_: &str, _: &Value| panic!("no tool may run after stop");
     let answer = work(&mut StopsMeanwhile(&stop), &mut call, &stop, &mut |_| {});
-    assert_eq!(answer.unwrap(), STOPPED);
+    assert_eq!(answer.unwrap().unwrap(), STOPPED);
 }
 
 #[test]
@@ -183,13 +190,21 @@ fn picks_a_sensible_model() {
     assert_eq!(pick(&hosted[..1]), "demo-a");
 }
 
+type Requests = Receiver<(String, Value)>;
+
+fn serve(replies: Vec<(u16, Value)>) -> (String, Requests) {
+    serve_with(json!(null), replies)
+}
+
 /// Answers one request per reply and passes on each request's head and body.
-fn serve(replies: Vec<(u16, Value)>) -> (String, Receiver<(String, Value)>) {
+/// Questions about loaded models are answered with `loaded` and not counted.
+fn serve_with(loaded: Value, replies: Vec<(u16, Value)>) -> (String, Requests) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let (sender, requests) = channel();
     std::thread::spawn(move || {
-        for (status, reply) in replies {
+        let mut replies = replies.into_iter().peekable();
+        while replies.peek().is_some() {
             let mut stream = BufReader::new(listener.accept().unwrap().0);
             let (mut head, mut length) = (String::new(), 0);
             loop {
@@ -206,7 +221,13 @@ fn serve(replies: Vec<(u16, Value)>) -> (String, Receiver<(String, Value)>) {
             let mut body = vec![0; length];
             stream.read_exact(&mut body).unwrap();
             let body = serde_json::from_slice(&body).unwrap_or_default();
-            sender.send((head.to_lowercase(), body)).unwrap();
+            let (status, reply) = match head.contains("/api/ps") {
+                true => (200, loaded.clone()),
+                false => {
+                    sender.send((head.to_lowercase(), body)).unwrap();
+                    replies.next().unwrap()
+                }
+            };
             let reply = reply.to_string();
             let length = reply.len();
             let head = format!(
@@ -221,20 +242,56 @@ fn serve(replies: Vec<(u16, Value)>) -> (String, Receiver<(String, Value)>) {
 }
 
 fn ask(provider: Provider, base: &str, key: Option<&str>, model: &str) -> Result<String> {
-    let key = key.map(str::to_owned);
-    let server = match provider {
-        Provider::Anthropic => anthropic::server(base, key)?,
-        Provider::OpenAiCompatible => openai::server(base, key)?,
-    };
-    let config = Config {
-        provider,
-        model: model.into(),
-        base_url: String::new(),
-    };
-    let mut session = Session::new(Mode::Teach);
-    let stop = AtomicBool::new(false);
-    let goal = "How do I save?";
-    converse(&config, server, goal, &mut session, &stop, &mut |_| {})
+    let mut talk = Talk::new(provider, base, model);
+    talk.key = key.map(str::to_owned);
+    talk.say("How do I save?")
+}
+
+/// A conversation with a test server, and everything it told the person.
+struct Talk {
+    conversation: Conversation,
+    config: Config,
+    key: Option<String>,
+    mode: Mode,
+    events: Vec<Event>,
+    /// Press stop as soon as the model says something.
+    stop_when_said: bool,
+}
+
+impl Talk {
+    fn new(provider: Provider, base: &str, model: &str) -> Self {
+        Self {
+            conversation: Conversation::default(),
+            config: Config {
+                provider,
+                model: model.into(),
+                base_url: base.into(),
+            },
+            key: (provider == Provider::Anthropic).then(|| "test-key".into()),
+            mode: Mode::Teach,
+            events: Vec::new(),
+            stop_when_said: false,
+        }
+    }
+
+    fn say(&mut self, goal: &str) -> Result<String> {
+        let base = &self.config.base_url;
+        let server = match self.config.provider {
+            Provider::Anthropic => anthropic::server(base, self.key.clone())?,
+            Provider::OpenAiCompatible => openai::server(base, self.key.clone())?,
+        };
+        let config = self.config.clone();
+        let mut session = Session::new(self.mode);
+        let stop = AtomicBool::new(false);
+        let mut on_event = |event| {
+            if self.stop_when_said && matches!(event, Event::Said(_)) {
+                stop.store(true, Ordering::Relaxed);
+            }
+            self.events.push(event);
+        };
+        let conversation = &mut self.conversation;
+        conversation.converse(config, server, goal, &mut session, &stop, &mut on_event)
+    }
 }
 
 #[test]
@@ -362,4 +419,248 @@ fn stop_does_not_wait_for_a_slow_model() {
     });
     assert!(error.is::<Stopped>());
     assert!(started.elapsed() < Duration::from_secs(5));
+}
+
+const BOTH: [Provider; 2] = [Provider::Anthropic, Provider::OpenAiCompatible];
+
+/// A model's reply: what it says, and an id for each tool it calls.
+fn reply(provider: Provider, text: &str, calls: &[&str]) -> (u16, Value) {
+    let body = match provider {
+        Provider::Anthropic => {
+            let mut content = vec![
+                json!({ "type": "thinking", "thinking": "", "signature": "signed" }),
+                json!({ "type": "text", "text": text }),
+            ];
+            content.extend(calls.iter().map(
+                |id| json!({ "type": "tool_use", "id": id, "name": "no_such_tool", "input": { "n": id } }),
+            ));
+            json!({ "content": content, "stop_reason": "end_turn" })
+        }
+        Provider::OpenAiCompatible => {
+            let mut message = json!({ "role": "assistant", "content": text });
+            if !calls.is_empty() {
+                let call = |id: &&str| {
+                    let arguments = json!({ "n": id }).to_string();
+                    let function = json!({ "name": "no_such_tool", "arguments": arguments });
+                    json!({ "id": id, "type": "function", "function": function })
+                };
+                message["tool_calls"] = calls.iter().map(call).collect();
+            }
+            json!({ "choices": [{ "finish_reason": "stop", "message": message }] })
+        }
+    };
+    (200, body)
+}
+
+/// What both providers demand of a history: the person and the AI take turns,
+/// nothing is empty, and each call is followed directly by its result.
+fn assert_valid(request: &Value) {
+    let messages = request["messages"].as_array().unwrap();
+    let mut open: Vec<Value> = Vec::new();
+    let mut last = "";
+    for message in messages {
+        let role = message["role"].as_str().unwrap();
+        let blocks = message["content"].as_array().cloned().unwrap_or_default();
+        let mut results: Vec<Value> = blocks
+            .iter()
+            .filter(|b| b["type"] == "tool_result")
+            .map(|b| b["tool_use_id"].clone())
+            .collect();
+        if role == "tool" {
+            results.push(message["tool_call_id"].clone());
+        }
+        if results.is_empty() {
+            assert!(open.is_empty(), "calls without a result: {open:?}");
+            assert_ne!(role, last, "two turns in a row in {messages:#?}");
+        }
+        for id in results {
+            let found = open.iter().position(|o| *o == id);
+            open.remove(found.expect("a result without a call"));
+        }
+        let calls = message["tool_calls"].as_array().into_iter().flatten();
+        let uses = blocks.iter().filter(|b| b["type"] == "tool_use");
+        open.extend(calls.chain(uses).map(|c| c["id"].clone()));
+        let has_text = message["content"].as_str().is_some_and(|t| !t.is_empty());
+        assert!(has_text || !blocks.is_empty() || !open.is_empty());
+        last = role;
+    }
+    assert!(open.is_empty(), "calls without a result: {open:?}");
+    assert_ne!(last, "assistant", "the AI is asked to answer itself");
+}
+
+#[test]
+fn a_conversation_can_move_between_threads() {
+    fn is_send<T: Send + Default>() {}
+    is_send::<Conversation>();
+}
+
+#[test]
+fn follow_ups_continue_the_conversation() {
+    for provider in BOTH {
+        let (base, requests) = serve(vec![
+            reply(provider, "Which file?", &[]),
+            reply(provider, "Looking.", &["a"]),
+            reply(provider, "Done.", &[]),
+        ]);
+        let mut talk = Talk::new(provider, &base, "demo-model");
+        assert_eq!(talk.say("Open my file").unwrap(), "Which file?");
+        assert_eq!(talk.say("The second one").unwrap(), "Done.");
+        let requests: Vec<_> = requests.try_iter().collect();
+        for (_, body) in &requests {
+            assert_valid(body);
+            let text = body["messages"].to_string();
+            assert!(text.contains("Open my file"));
+        }
+        let text = requests[2].1["messages"].to_string();
+        assert!(text.contains("Which file?") && text.contains("The second one"));
+    }
+}
+
+#[test]
+fn history_stays_valid_however_a_run_ends() {
+    for provider in BOTH {
+        let refusal = match provider {
+            Provider::Anthropic => json!({ "content": [], "stop_reason": "refusal" }),
+            Provider::OpenAiCompatible => {
+                json!({ "choices": [{ "finish_reason": "content_filter", "message": {} }] })
+            }
+        };
+        let step = || reply(provider, "Next.", &["a", "b"]);
+        let endings = [
+            ("stop before a tool", vec![step()], true),
+            (
+                "error",
+                vec![step(), (400, json!({ "error": "bad" }))],
+                false,
+            ),
+            (
+                "error at once",
+                vec![(400, json!({ "error": "bad" }))],
+                false,
+            ),
+            ("refusal", vec![step(), (200, refusal)], false),
+            (
+                "empty answer",
+                vec![step(), reply(provider, " ", &[])],
+                false,
+            ),
+            ("same failure", vec![step(), step(), step()], false),
+        ];
+        for (name, mut replies, stop) in endings {
+            let before = replies.len();
+            replies.push(reply(provider, "Fine.", &[]));
+            let (base, requests) = serve(replies);
+            let mut talk = Talk::new(provider, &base, "demo-model");
+            talk.stop_when_said = stop;
+            let _ = talk.say("First goal");
+            talk.stop_when_said = false;
+            assert_eq!(talk.say("Second goal").unwrap(), "Fine.", "{name}");
+
+            let requests: Vec<_> = requests.try_iter().collect();
+            assert_eq!(requests.len(), before + 1, "{name}");
+            requests.iter().for_each(|(_, body)| assert_valid(body));
+            let kept = requests[before].1.to_string().contains("First goal");
+            assert_eq!(kept, name != "refusal", "{name}");
+        }
+    }
+}
+
+#[test]
+fn the_step_limit_counts_for_each_goal() {
+    for provider in BOTH {
+        let ids: Vec<String> = (0..MAX_STEPS + 10).map(|i| format!("call{i}")).collect();
+        let mut replies: Vec<_> = ids.iter().map(|id| reply(provider, "", &[id])).collect();
+        replies.push(reply(provider, "Done.", &[]));
+        let (base, requests) = serve(replies);
+        let mut talk = Talk::new(provider, &base, "demo-model");
+        let answer = talk.say("A long task").unwrap();
+        assert!(answer.contains("may not be finished"));
+        assert_eq!(talk.say("Go on").unwrap(), "Done.");
+        requests.iter().for_each(|(_, body)| assert_valid(&body));
+    }
+}
+
+#[test]
+fn a_changed_ai_does_not_get_the_old_conversation() {
+    for provider in BOTH {
+        let first = "http://127.0.0.1:1/v1";
+        let other = BOTH.into_iter().find(|p| *p != provider).unwrap();
+        // Another provider, and another server of the same kind.
+        for new in [other, provider] {
+            let (base, requests) = serve(vec![reply(new, "Who are you?", &[])]);
+            let mut talk = Talk::new(provider, first, "demo-model");
+            talk.conversation.messages = vec![
+                json!({ "role": "user", "content": "private" }),
+                json!({ "role": "assistant", "content": "Hello." }),
+            ];
+            talk.conversation.ai = Some(Ai {
+                config: talk.config.clone(),
+                server: first.into(),
+                model: "demo-model".into(),
+                mode: talk.mode,
+            });
+            talk.config.provider = new;
+            talk.config.base_url = base;
+            talk.key = (new == Provider::Anthropic).then(|| "test-key".into());
+            talk.say("And now?").unwrap();
+            let (_, body) = requests.recv().unwrap();
+            assert_valid(&body);
+            assert!(!body.to_string().contains("private"));
+            let told = |e: &Event| matches!(e, Event::Said(text) if text.contains("settings"));
+            assert!(talk.events.iter().any(told));
+        }
+    }
+}
+
+#[test]
+fn another_model_or_mode_keeps_the_words_but_not_the_thinking() {
+    let provider = Provider::Anthropic;
+    let (base, requests) = serve(vec![
+        reply(provider, "Looking.", &["a"]),
+        reply(provider, "Shown.", &[]),
+        reply(provider, "Same.", &[]),
+        reply(provider, "Doing it.", &[]),
+    ]);
+    let mut talk = Talk::new(provider, &base, "demo-model");
+    talk.say("Show me").unwrap();
+    talk.say("Again").unwrap();
+    talk.mode = Mode::Do;
+    talk.say("Do it for me").unwrap();
+    let requests: Vec<_> = requests.try_iter().collect();
+    assert!(requests[2].1.to_string().contains("signed"));
+    let (_, body) = &requests[3];
+    assert_valid(body);
+    assert!(!body.to_string().contains("signed"));
+    assert!(body["messages"].to_string().contains("Show me"));
+}
+
+#[test]
+fn a_chosen_model_is_kept_for_follow_ups() {
+    let provider = Provider::OpenAiCompatible;
+    let (base, requests) = serve(vec![
+        (200, json!({ "data": [{ "id": "demo-model" }] })),
+        reply(provider, "One.", &[]),
+        reply(provider, "Two.", &[]),
+    ]);
+    let mut talk = Talk::new(provider, &base, "");
+    talk.say("First").unwrap();
+    talk.say("Second").unwrap();
+    assert_eq!(requests.try_iter().nth(2).unwrap().1["model"], "demo-model");
+}
+
+#[test]
+fn says_once_when_ollama_gives_too_little_memory() {
+    let provider = Provider::OpenAiCompatible;
+    let hints = |context: u64| {
+        let loaded = json!({ "models": [{ "name": "demo:latest", "context_length": context }] });
+        let replies = vec![reply(provider, "One.", &[]), reply(provider, "Two.", &[])];
+        let (base, _requests) = serve_with(loaded, replies);
+        let mut talk = Talk::new(provider, &base, "demo");
+        talk.say("First").unwrap();
+        talk.say("Second").unwrap();
+        let hint = |e: &&Event| matches!(e, Event::Said(t) if t.contains("4096 tokens"));
+        talk.events.iter().filter(hint).count()
+    };
+    assert_eq!(hints(4_096), 1);
+    assert_eq!(hints(64_000), 0);
 }

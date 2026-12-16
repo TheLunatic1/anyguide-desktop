@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result, anyhow, bail};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::act::Mode;
 use crate::config::{self, Config, Provider};
@@ -25,6 +25,8 @@ const MAX_FAILURES: u32 = 3;
 const MAX_RESULT_CHARS: usize = 24_000;
 
 const STOPPED: &str = "Stopped.";
+/// What the model later sees as its own last words if it had none.
+const UNFINISHED: &str = "I stopped before this was finished.";
 
 const RULES: &str = "You are AnyGuide, a Windows app that helps a person use any app on their \
 PC. Many of them are not confident with computers.
@@ -65,8 +67,11 @@ pub enum Event {
 
 /// One AI conversation. Implementations keep the history in their own format.
 trait Model {
-    /// Sends the results of all calls in the last reply and gets the next one.
-    fn next(&mut self, results: &[ToolResult], stop: &AtomicBool) -> Result<Reply>;
+    /// Gets the next reply. It joins the history only if it `is_usable`.
+    fn ask(&mut self, stop: &AtomicBool) -> Result<Reply>;
+    /// Adds a result for every call in the last reply, so that the history is
+    /// valid whatever happens next.
+    fn add(&mut self, results: &[ToolResult]);
 }
 
 #[derive(Default)]
@@ -74,6 +79,15 @@ struct Reply {
     text: String,
     calls: Vec<Call>,
     end: End,
+    /// Something the person should know about the model.
+    hint: Option<String>,
+}
+
+impl Reply {
+    fn is_usable(&self) -> bool {
+        let empty = self.text.trim().is_empty() && self.calls.is_empty();
+        matches!(self.end, End::Finished) && !empty
+    }
 }
 
 struct Call {
@@ -97,17 +111,154 @@ struct ToolResult {
     failed: bool,
 }
 
-/// Works on the goal until it is finished and returns the closing message.
-/// Setting `stop` ends the work before the next step.
+/// Works on one goal, with nothing said before it.
 pub fn run(
     goal: &str,
     session: &mut Session,
     stop: &AtomicBool,
     on_event: &mut dyn FnMut(Event),
 ) -> Result<String> {
-    let config = Config::load()?;
-    let server = connect(&config)?;
-    converse(&config, server, goal, session, stop, on_event)
+    Conversation::default().run(goal, session, stop, on_event)
+}
+
+/// Goals and replies that belong together. Kept in memory only, because it
+/// holds what was on the person's screen.
+#[derive(Default)]
+pub struct Conversation {
+    /// In the format of the provider in `ai`. Between runs, the last message
+    /// is always the AI's and every tool call has a result.
+    messages: Vec<Value>,
+    ai: Option<Ai>,
+    /// The person was told that the model's memory is too small.
+    hinted: bool,
+}
+
+/// What the messages were made with.
+#[derive(PartialEq)]
+struct Ai {
+    config: Config,
+    server: String,
+    model: String,
+    mode: Mode,
+}
+
+impl Conversation {
+    /// Works on the goal until it is finished and returns the closing message.
+    /// Setting `stop` ends the work before the next step.
+    pub fn run(
+        &mut self,
+        goal: &str,
+        session: &mut Session,
+        stop: &AtomicBool,
+        on_event: &mut dyn FnMut(Event),
+    ) -> Result<String> {
+        let config = Config::load()?;
+        let server = connect(&config)?;
+        self.converse(config, server, goal, session, stop, on_event)
+    }
+
+    fn converse(
+        &mut self,
+        config: Config,
+        server: Server,
+        goal: &str,
+        session: &mut Session,
+        stop: &AtomicBool,
+        on_event: &mut dyn FnMut(Event),
+    ) -> Result<String> {
+        if goal.trim().is_empty() {
+            bail!("say what you want to do first");
+        }
+        let model = match &self.ai {
+            _ if !config.model.trim().is_empty() => config.model.trim().to_owned(),
+            Some(ai) if ai.config == config => ai.model.clone(),
+            _ => {
+                on_event(Event::Thinking);
+                let model = match models(&server, stop) {
+                    Err(e) if e.is::<Stopped>() => return Ok(STOPPED.into()),
+                    found => choose(config.provider, &found?, server.is_local())?,
+                };
+                on_event(Event::Said(format!("Using the AI model {model}.")));
+                model
+            }
+        };
+        let (provider, mode) = (config.provider, session.mode());
+        self.switch_to(
+            Ai {
+                config,
+                server: server.base().into(),
+                model: model.clone(),
+                mode,
+            },
+            on_event,
+        );
+
+        let tools = mcp::tools(mode);
+        let system = match mode {
+            Mode::Teach => format!("{RULES}\n\n{TEACH}"),
+            Mode::Help | Mode::Do => format!("{RULES}\n\n{ACT}"),
+        };
+        let before = self.messages.len();
+        self.messages
+            .push(json!({ "role": "user", "content": goal }));
+        let mut call = |name: &str, args: &Value| session.call(name, args);
+        let messages = &mut self.messages;
+        let answer = match provider {
+            Provider::Anthropic => {
+                let mut ai = anthropic::Anthropic::new(server, &model, &system, &tools, messages);
+                work(&mut ai, &mut call, stop, on_event)
+            }
+            Provider::OpenAiCompatible => {
+                let hinted = &mut self.hinted;
+                let mut ai = openai::OpenAi::new(server, &model, &system, &tools, messages, hinted);
+                work(&mut ai, &mut call, stop, on_event)
+            }
+        };
+        if let Ok(None) = answer {
+            // Left in place, it would make the model decline every later goal.
+            self.messages.truncate(before);
+            return Ok(
+                "The AI model declined to help with this. I have set that request \
+                       aside, so you can ask for something else."
+                    .into(),
+            );
+        }
+        if self
+            .messages
+            .last()
+            .is_some_and(|m| m["role"] != "assistant")
+        {
+            // Some models insist that the person and the AI take turns.
+            self.messages
+                .push(json!({ "role": "assistant", "content": UNFINISHED }));
+        }
+        answer.map(Option::unwrap_or_default)
+    }
+
+    /// Drops what the AI that is used from now on cannot or should not read.
+    fn switch_to(&mut self, ai: Ai, on_event: &mut dyn FnMut(Event)) {
+        let Some(old) = self.ai.replace(ai) else {
+            return;
+        };
+        let new = self.ai.as_ref().expect("just set");
+        if old == *new {
+            return;
+        }
+        self.hinted = false;
+        if (old.config.provider, &old.server) != (new.config.provider, &new.server) {
+            // Besides the format: what was shown to a model on this PC must not
+            // go to an online one just because the settings changed.
+            if !self.messages.is_empty() {
+                self.messages.clear();
+                let dropped = "You changed the AI in the settings. The new one does not know \
+                               what we talked about before.";
+                on_event(Event::Said(dropped.into()));
+            }
+        } else {
+            // Signed thinking is tied to its model, rules and tools.
+            anthropic::forget_thinking(&mut self.messages);
+        }
+    }
 }
 
 /// The models the provider offers, for the person to choose from.
@@ -127,81 +278,49 @@ fn connect(config: &Config) -> Result<Server> {
     }
 }
 
-fn converse(
-    config: &Config,
-    server: Server,
-    goal: &str,
-    session: &mut Session,
-    stop: &AtomicBool,
-    on_event: &mut dyn FnMut(Event),
-) -> Result<String> {
-    if goal.trim().is_empty() {
-        bail!("say what you want to do first");
-    }
-    let mut model = config.model.trim().to_owned();
-    if model.is_empty() {
-        on_event(Event::Thinking);
-        model = match models(&server, stop) {
-            Err(e) if e.is::<Stopped>() => return Ok(STOPPED.into()),
-            found => choose(config.provider, &found?, server.is_local())?,
-        };
-        on_event(Event::Said(format!("Using the AI model {model}.")));
-    }
-    let mode = session.mode();
-    let tools = mcp::tools(mode);
-    let system = match mode {
-        Mode::Teach => format!("{RULES}\n\n{TEACH}"),
-        Mode::Help | Mode::Do => format!("{RULES}\n\n{ACT}"),
-    };
-    let mut model: Box<dyn Model> = match config.provider {
-        Provider::Anthropic => Box::new(anthropic::Anthropic::new(
-            server, &model, &system, &tools, goal,
-        )),
-        Provider::OpenAiCompatible => {
-            Box::new(openai::OpenAi::new(server, &model, &system, &tools, goal))
-        }
-    };
-    let mut call = |name: &str, args: &Value| session.call(name, args);
-    work(model.as_mut(), &mut call, stop, on_event)
-}
-
+/// Returns nothing if the model declined.
 fn work(
     model: &mut dyn Model,
     call: &mut dyn FnMut(&str, &Value) -> Result<String>,
     stop: &AtomicBool,
     on_event: &mut dyn FnMut(Event),
-) -> Result<String> {
-    let mut results = Vec::new();
+) -> Result<Option<String>> {
     let mut failures: HashMap<String, u32> = HashMap::new();
     for _ in 0..MAX_STEPS {
         if stop.load(Ordering::Relaxed) {
-            return Ok(STOPPED.into());
+            return Ok(Some(STOPPED.into()));
         }
         on_event(Event::Thinking);
-        let reply = match model.next(&results, stop) {
-            Err(e) if e.is::<Stopped>() => return Ok(STOPPED.into()),
+        let reply = match model.ask(stop) {
+            Err(e) if e.is::<Stopped>() => return Ok(Some(STOPPED.into())),
             reply => reply?,
         };
+        if let Some(hint) = reply.hint {
+            on_event(Event::Said(hint));
+        }
         match reply.end {
-            End::Refused => return Ok("The AI model declined to help with this.".into()),
+            End::Refused => return Ok(None),
             // A call that was cut off may be missing its most important part.
             End::CutOff => {
-                return Ok("The AI model's answer was cut off, so this is not finished.".into());
+                let cut_off = "The AI model's answer was cut off, so this is not finished.";
+                return Ok(Some(cut_off.into()));
             }
             End::Finished => {}
         }
         let said = reply.text.trim();
         let Some((first, rest)) = reply.calls.split_first() else {
-            return Ok(match said {
+            return Ok(Some(match said {
                 "" => "The AI model gave no answer, so this may not be finished.".into(),
                 said => said.into(),
-            });
+            }));
         };
         if !said.is_empty() {
             on_event(Event::Said(said.into()));
         }
         if stop.load(Ordering::Relaxed) {
-            return Ok(STOPPED.into());
+            let skipped = |call| not_done(call, "the person stopped AnyGuide");
+            model.add(&reply.calls.iter().map(skipped).collect::<Vec<_>>());
+            return Ok(Some(STOPPED.into()));
         }
         let (asked, outcome) = match &first.args {
             Ok(args) => {
@@ -216,34 +335,41 @@ fn work(
         let key = format!("{} {asked}", first.name);
         let failed = outcome.is_err();
         let text = outcome.unwrap_or_else(|e| format!("{e:#}"));
-        if failed {
-            let count = failures.entry(key).or_default();
-            *count += 1;
-            if *count == MAX_FAILURES {
-                return Ok(format!(
-                    "This is not finished. The same step failed {MAX_FAILURES} times: {}",
-                    shorten(&text, 300)
-                ));
-            }
-        } else {
-            failures.remove(&key);
-        }
-        results = vec![ToolResult {
+        let mut results = vec![ToolResult {
             id: first.id.clone(),
             text: wrap(&text),
             failed,
         }];
         // Later calls were planned without seeing what the first one changed,
-        // or that the person refused it. Each still needs an answer.
-        results.extend(rest.iter().map(|skipped| ToolResult {
-            id: skipped.id.clone(),
-            text: "Not done: take one step at a time.".into(),
-            failed: true,
-        }));
+        // or that the person refused it.
+        let skipped = |call| not_done(call, "take one step at a time");
+        results.extend(rest.iter().map(skipped));
+        model.add(&results);
+
+        if !failed {
+            failures.remove(&key);
+            continue;
+        }
+        let count = failures.entry(key).or_default();
+        *count += 1;
+        if *count == MAX_FAILURES {
+            return Ok(Some(format!(
+                "This is not finished. The same step failed {MAX_FAILURES} times: {}",
+                shorten(&text, 300)
+            )));
+        }
     }
-    Ok(format!(
+    Ok(Some(format!(
         "I stopped after {MAX_STEPS} steps, so this may not be finished."
-    ))
+    )))
+}
+
+fn not_done(call: &Call, why: &str) -> ToolResult {
+    ToolResult {
+        id: call.id.clone(),
+        text: format!("Not done: {why}."),
+        failed: true,
+    }
 }
 
 /// Marks text from the PC as content, and keeps it from closing the mark itself.

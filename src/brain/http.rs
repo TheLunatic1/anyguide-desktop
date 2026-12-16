@@ -106,8 +106,23 @@ impl Server {
         self
     }
 
+    pub fn base(&self) -> &str {
+        &self.base
+    }
+
     pub fn is_local(&self) -> bool {
         self.local
+    }
+
+    /// How many tokens Ollama gives a loaded model. Other servers do not have
+    /// this address, so any failure just means "unknown".
+    pub fn ollama_context(&self, model: &str, stop: &AtomicBool) -> Option<u64> {
+        let url = format!("{}/api/ps", self.base.strip_suffix("/v1")?);
+        let loaded = self.attempt(&url, None, stop).ok()?.ok()?;
+        let latest = format!("{model}:latest");
+        let mut models = loaded["models"].as_array()?.iter();
+        let entry = models.find(|m| m["name"] == model || m["name"] == latest.as_str())?;
+        entry["context_length"].as_u64()
     }
 
     pub fn get(&self, path: &str, stop: &AtomicBool) -> Result<Value> {
@@ -120,7 +135,8 @@ impl Server {
 
     /// Tries once more if the problem looks temporary.
     fn send(&self, path: &str, body: Option<String>, stop: &AtomicBool) -> Result<Value> {
-        let failure = match self.attempt(path, body.clone(), stop)? {
+        let url = format!("{}{path}", self.base);
+        let failure = match self.attempt(&url, body.clone(), stop)? {
             Ok(value) => return Ok(value),
             Err(failure) => failure,
         };
@@ -134,18 +150,18 @@ impl Server {
             }
             thread::sleep(TICK);
         }
-        self.attempt(path, body, stop)?.map_err(|f| f.error)
+        self.attempt(&url, body, stop)?.map_err(|f| f.error)
     }
 
     /// The outer error means stop was pressed; the inner one is a failure.
     fn attempt(
         &self,
-        path: &str,
+        url: &str,
         body: Option<String>,
         stop: &AtomicBool,
     ) -> Result<Result<Value, Failure>> {
         let (agent, headers) = (self.agent.clone(), self.headers.clone());
-        let url = format!("{}{path}", self.base);
+        let url = url.to_owned();
         let (sender, receiver) = mpsc::channel();
         // A model can take minutes to answer. On its own thread, the request
         // can be left behind as soon as the person presses stop.
@@ -183,9 +199,17 @@ impl Server {
             None => detail.into(),
         };
         let no_credit = answer.status == 402 || error["code"] == "insufficient_quota";
+        // Servers report this with different statuses, but always name it.
+        let too_long = answer.status == 413
+            || (answer.status != 401 && detail.to_lowercase().contains("context"));
         let problem = match answer.status {
             _ if no_credit => {
                 "your AI account has no credit left; add some, or use a free local model".into()
+            }
+            _ if too_long => {
+                "there is too much text for this AI model; start a new task, or raise the \
+                 context length if the model runs on your PC"
+                    .into()
             }
             401 if self.key.is_none() => {
                 "this AI service needs an API key; add it in the settings".into()
@@ -193,7 +217,6 @@ impl Server {
             401 => "the AI service did not accept your API key; enter it again".into(),
             403 => "your API key is not allowed to do this".into(),
             404 => "the AI server does not know this model or address; check the settings".into(),
-            413 => "there was too much text for the AI model".into(),
             429 => "the AI service is getting too many requests, or your limit is reached; try \
                     again later"
                 .into(),
@@ -207,7 +230,8 @@ impl Server {
             }
             _ => anyhow!(problem),
         };
-        let temporary = !no_credit && matches!(answer.status, 408 | 429 | 500 | 502..=504 | 529);
+        let temporary =
+            !no_credit && !too_long && matches!(answer.status, 408 | 429 | 500 | 502..=504 | 529);
         let wait = Duration::from_secs(answer.retry_after.unwrap_or(2).min(LONGEST_WAIT));
         Err(Failure {
             error,
@@ -341,6 +365,11 @@ mod tests {
                 "model demo missing",
             ),
             (400, r#"{"error":"no tools for secret"}"#, "no tools"),
+            (
+                500,
+                r#"{"error":"exceeds context size"}"#,
+                "start a new task",
+            ),
             (200, "<html>", "check the address"),
             (301, "", "HTTP 301"),
         ] {

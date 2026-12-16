@@ -14,12 +14,12 @@ const CONTEXT_EDITING: &str = "context-management-2025-06-27";
 /// Room for thinking as well as the answer.
 const MAX_TOKENS: u32 = 16_000;
 
-pub struct Anthropic {
+pub struct Anthropic<'a> {
     server: Server,
     /// Everything except the conversation. It never changes during a run, so
     /// the provider can reuse its cached copy.
     request: Value,
-    messages: Vec<Value>,
+    messages: &'a mut Vec<Value>,
 }
 
 pub fn server(base: &str, key: Option<String>) -> Result<Server> {
@@ -30,8 +30,24 @@ pub fn server(base: &str, key: Option<String>) -> Result<Server> {
     Ok(server.with_header("anthropic-version", VERSION))
 }
 
-impl Anthropic {
-    pub fn new(server: Server, model: &str, system: &str, tools: &Value, goal: &str) -> Self {
+/// Removes the model's signed thinking. Needed when the model, the rules or
+/// the tools change; taking out all of it keeps the rest valid.
+pub fn forget_thinking(messages: &mut [Value]) {
+    for message in messages {
+        if let Some(blocks) = message["content"].as_array_mut() {
+            blocks.retain(|b| b["type"] != "thinking" && b["type"] != "redacted_thinking");
+        }
+    }
+}
+
+impl<'a> Anthropic<'a> {
+    pub fn new(
+        server: Server,
+        model: &str,
+        system: &str,
+        tools: &Value,
+        messages: &'a mut Vec<Value>,
+    ) -> Self {
         let tools: Vec<Value> = tools
             .as_array()
             .into_iter()
@@ -65,28 +81,29 @@ impl Anthropic {
         Self {
             server: server.with_header("anthropic-beta", CONTEXT_EDITING),
             request,
-            messages: vec![json!({ "role": "user", "content": goal })],
+            messages,
         }
     }
 }
 
-impl Model for Anthropic {
-    fn next(&mut self, results: &[ToolResult], stop: &AtomicBool) -> Result<Reply> {
-        if !results.is_empty() {
-            let blocks: Vec<Value> = results
-                .iter()
-                .map(|r| {
-                    json!({
-                        "type": "tool_result",
-                        "tool_use_id": r.id,
-                        "content": r.text,
-                        "is_error": r.failed,
-                    })
+impl Model for Anthropic<'_> {
+    fn add(&mut self, results: &[ToolResult]) {
+        let blocks: Vec<Value> = results
+            .iter()
+            .map(|r| {
+                json!({
+                    "type": "tool_result",
+                    "tool_use_id": r.id,
+                    "content": r.text,
+                    "is_error": r.failed,
                 })
-                .collect();
-            self.messages
-                .push(json!({ "role": "user", "content": blocks }));
-        }
+            })
+            .collect();
+        self.messages
+            .push(json!({ "role": "user", "content": blocks }));
+    }
+
+    fn ask(&mut self, stop: &AtomicBool) -> Result<Reply> {
         self.request["messages"] = self.messages.clone().into();
         let answer = self.server.post("/messages", &self.request, stop)?;
 
@@ -111,9 +128,11 @@ impl Model for Anthropic {
             Some("max_tokens" | "model_context_window_exceeded") => End::CutOff,
             _ => End::Finished,
         };
-        // Sent back exactly as received: thinking blocks are signed.
-        self.messages
-            .push(json!({ "role": "assistant", "content": blocks }));
+        if reply.is_usable() {
+            // Sent back exactly as received: thinking blocks are signed.
+            self.messages
+                .push(json!({ "role": "assistant", "content": blocks }));
+        }
         Ok(reply)
     }
 }
