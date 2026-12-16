@@ -10,6 +10,7 @@ mod search;
 mod store;
 mod system;
 mod ui;
+mod vision;
 
 use std::time::{Duration, Instant};
 
@@ -36,6 +37,14 @@ enum Command {
         /// Print the controls as JSON
         #[arg(long)]
         json: bool,
+    },
+    /// Read the text in a picture of a window, for apps that draw their own controls
+    ReadText {
+        /// Part of the window title, or the program name
+        window: String,
+        /// The app's language, such as en-US, if it differs from that of Windows
+        #[arg(long)]
+        language: Option<String>,
     },
     /// Glow around a control until it is clicked
     Show {
@@ -85,6 +94,7 @@ fn main() -> Result<()> {
         }
         Command::Open { app } => println!("Opening {}", launch::open(&app)?),
         Command::Scan { window, json } => scan(&window, json)?,
+        Command::ReadText { window, language } => read_text(&window, language.as_deref())?,
         Command::Show {
             window,
             target,
@@ -130,6 +140,21 @@ fn act(window: &str, target: &str, action: act::Action) -> Result<()> {
     let window = ui.find_window(window)?;
     let done = ui.act(&window, target, None, action, act::Mode::Help, &mut false)?;
     println!("{done}");
+    Ok(())
+}
+
+fn read_text(window: &str, language: Option<&str>) -> Result<()> {
+    let hwnd = ui::Ui::new()?.find_window(window)?.handle()?;
+    let started = Instant::now();
+    let spots = match language {
+        Some(language) => vision::read_text_in(hwnd, language)?,
+        None => vision::read_text(hwnd)?,
+    };
+    let elapsed = started.elapsed().as_millis();
+    for vision::TextSpot { text, area: a } in &spots {
+        println!("{:>5},{:<5} {text}", a.left, a.top);
+    }
+    eprintln!("{} pieces of text in {elapsed} ms", spots.len());
     Ok(())
 }
 

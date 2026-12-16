@@ -78,7 +78,7 @@ impl Window {
             .map_or(String::new(), |h| format!("#{:x}", h.0 as usize))
     }
 
-    fn handle(&self) -> Result<HWND> {
+    pub fn handle(&self) -> Result<HWND> {
         let handle = self.element.get_native_window_handle();
         Ok(handle.context("the window was closed")?.into())
     }
