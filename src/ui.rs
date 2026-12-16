@@ -13,9 +13,10 @@ use uiautomation::variants::Variant;
 use uiautomation::{UIAutomation, UIElement};
 use windows::Win32::Foundation::HWND;
 
-use crate::act::{self, Action, Direction, Mode};
+use crate::act::{self, Action, Direction, Mode, Stop, Way};
 use crate::input::{self, Keys, Mouse};
 use crate::overlay::{self, Area, Outcome};
+use crate::spots::{self, Spot};
 use crate::store::{self, App};
 use crate::{search, system};
 
@@ -36,6 +37,13 @@ const USEFUL: &[&str] = &[
     "TabItem",
     "TreeItem",
 ];
+
+/// The kind of text that was read from a picture. Real controls of this kind
+/// are never listed.
+pub const TEXT: &str = "Text";
+
+/// With fewer controls of its own than this, an app probably draws its own.
+const FEW_CONTROLS: usize = 3;
 
 /// Parts of a window that show someone's own content: pages, files, messages.
 const CONTENT: &[&str] = &[
@@ -142,28 +150,66 @@ pub struct Found {
     pub group: String,
     /// Inside a page, list or other part that shows someone's own content.
     in_content: bool,
+    /// Minimize, close and so on, which every window has.
+    in_title_bar: bool,
     /// Its place among the controls of the window.
     place: usize,
-    element: UIElement,
+    source: Source,
+}
+
+enum Source {
+    Control(UIElement),
+    Picture(Spot),
+}
+
+/// What is in a window, with a note when a picture had to be read.
+pub struct Contents {
+    pub found: Vec<Found>,
+    pub note: Option<String>,
 }
 
 impl Found {
     /// Where it is now, or nothing if it can no longer be seen.
     fn area(&self) -> Option<Area> {
-        if self.element.is_offscreen().ok()? {
-            return None;
+        match &self.source {
+            Source::Control(element) if element.is_offscreen().ok()? => None,
+            Source::Control(element) => visible_area(&element.get_bounding_rectangle().ok()?),
+            Source::Picture(spot) => spot.area(),
         }
-        visible_area(&self.element.get_bounding_rectangle().ok()?)
     }
 
     /// Identifies this control for as long as it stays on screen.
     pub fn id(&self) -> String {
-        let parts = self.element.get_runtime_id().unwrap_or_default();
+        let element = match &self.source {
+            Source::Control(element) => element,
+            Source::Picture(spot) => return spot.id(),
+        };
+        let parts = element.get_runtime_id().unwrap_or_default();
         if parts.is_empty() {
             return spare_id(self.place, &self.control);
         }
         let parts: Vec<String> = parts.iter().map(i32::to_string).collect();
         parts.join(".")
+    }
+}
+
+impl From<Spot> for Found {
+    fn from(spot: Spot) -> Self {
+        Self {
+            control: Control {
+                kind: TEXT.into(),
+                name: spot.text().into(),
+                automation_id: String::new(),
+                shortcut: String::new(),
+                help: String::new(),
+                enabled: true,
+            },
+            group: String::new(),
+            in_content: true,
+            in_title_bar: false,
+            place: 0,
+            source: Source::Picture(spot),
+        }
     }
 }
 
@@ -173,6 +219,14 @@ fn spare_id(place: usize, control: &Control) -> String {
     let mut hash = DefaultHasher::new();
     (&control.kind, &control.name, &control.automation_id).hash(&mut hash);
     format!("{place}-{:x}", hash.finish())
+}
+
+/// What a control is inside of.
+#[derive(Clone, Default)]
+struct Around {
+    group: String,
+    in_content: bool,
+    in_title_bar: bool,
 }
 
 pub struct Ui {
@@ -223,9 +277,15 @@ impl Ui {
 
     /// Waits until a control matching the name appears and returns the matches.
     /// The window may not be open yet either.
-    pub fn wait_for(&self, window: &str, target: &str, timeout: Duration) -> Result<Vec<Found>> {
+    pub fn wait_for(
+        &self,
+        window: &str,
+        target: &str,
+        timeout: Duration,
+        stop: &mut Stop,
+    ) -> Result<Vec<Found>> {
         let mut problem = None;
-        let found = wait_until(timeout, || {
+        let found = wait_until(timeout, stop, || {
             let look = || {
                 let mut found = rank(self.scan(&self.find_window(window)?)?, target);
                 found.retain(|f| f.control.score(target) >= search::CONFIDENT);
@@ -236,10 +296,64 @@ impl Ui {
             };
             look().map_err(|e| problem = Some(e)).ok()
         });
-        found.with_context(|| match problem {
-            Some(e) => format!("timed out: {e}"),
-            None => "timed out".into(),
-        })
+        if let Some(found) = found {
+            return Ok(found);
+        }
+        stop.check()?;
+        // Too slow and too intrusive to repeat, so only one look at the end.
+        if let Ok(window) = self.find_window(window)
+            && let Ok(contents) = self.read(&window, Some(target))
+        {
+            let mut found = rank(contents.found, target);
+            found.retain(|f| f.control.score(target) >= search::CONFIDENT);
+            if !found.is_empty() {
+                return Ok(found);
+            }
+        }
+        match problem {
+            Some(e) => bail!("timed out: {e}"),
+            None => bail!("timed out"),
+        }
+    }
+
+    /// What is in the window now. A picture is read only if the app says almost
+    /// nothing, or nothing that answers the query.
+    pub fn read(&self, window: &Window, query: Option<&str>) -> Result<Contents> {
+        let mut found = self.scan_in_front(window)?;
+        let answered = query.is_none_or(|q| {
+            let mut scores = found.iter().map(|f| f.control.score(q));
+            scores.any(|score| score >= search::CONFIDENT)
+        });
+        if answered && !is_nearly_empty(&found) {
+            return Ok(Contents { found, note: None });
+        }
+        let note = match self.read_picture(window) {
+            Ok(text) => {
+                found.extend(text.spots.into_iter().map(Found::from));
+                text.note
+            }
+            // The real controls are still worth having.
+            Err(e) => format!("The text in this window could not be read: {e:#}"),
+        };
+        let note = Some(note);
+        Ok(Contents { found, note })
+    }
+
+    /// A minimized window lists nothing, so this opens it and looks again.
+    fn scan_in_front(&self, window: &Window) -> Result<Vec<Found>> {
+        let found = self.scan(window)?;
+        if !is_nearly_empty(&found) {
+            return Ok(found);
+        }
+        input::bring_to_front(input::active_part(window.handle()?));
+        self.scan(window)
+    }
+
+    fn read_picture(&self, window: &Window) -> Result<spots::Reading> {
+        // Minimized windows have no picture.
+        let part = input::active_part(window.handle()?);
+        input::bring_to_front(part);
+        spots::read(part)
     }
 
     /// Every visible, usable control in the window.
@@ -255,18 +369,19 @@ impl Ui {
         let root = root.context("the window did not answer")?;
 
         let mut found = Vec::new();
-        let mut waiting: Vec<_> = children(&root).map(|c| (c, String::new(), false)).collect();
-        while let Some((element, group, in_content)) = waiting.pop() {
+        let mut waiting: Vec<_> = children(&root).map(|c| (c, Around::default())).collect();
+        while let Some((element, around)) = waiting.pop() {
             let name = element.get_cached_name().unwrap_or_default();
-            let inner_group = if name.trim().is_empty() || name == window.title {
-                group.clone()
-            } else {
-                name
-            };
-            let inner_content = in_content || CONTENT.contains(&cached_kind(&element).as_str());
-            waiting.extend(children(&element).map(|c| (c, inner_group.clone(), inner_content)));
+            let kind = cached_kind(&element);
+            let mut inside = around.clone();
+            if !name.trim().is_empty() && name != window.title {
+                inside.group = name;
+            }
+            inside.in_content |= CONTENT.contains(&kind.as_str());
+            inside.in_title_bar |= kind == "TitleBar";
+            waiting.extend(children(&element).map(|c| (c, inside.clone())));
             let place = found.len();
-            found.extend(describe_control(element, group, in_content, place));
+            found.extend(describe_control(element, kind, around, place));
         }
         Ok(found)
     }
@@ -279,11 +394,12 @@ impl Ui {
         id: Option<&str>,
         say: &str,
         timeout: Duration,
+        stop: &Stop,
     ) -> Result<Outcome> {
         let found = self.pick(window, target, id)?;
         // Best effort. The glow is still right if the window stays behind.
         input::bring_to_front(input::active_part(window.handle()?));
-        overlay::glow(say, timeout, || found.area())
+        overlay::glow(say, timeout, stop, || found.area())
     }
 
     /// Acts on one control, if the rules and the person allow it.
@@ -295,30 +411,47 @@ impl Ui {
         id: Option<&str>,
         action: Action,
         mode: Mode,
-        stopped: &mut bool,
+        stop: &mut Stop,
     ) -> Result<String> {
         act::check_mode(mode)?;
         let found = self.pick(window, target, id)?;
         let label = found.control.label();
-        let way = act::way_to_press(&found.element, &found.control);
+        act::check_target(&found.control, action)?;
+        let way = match &found.source {
+            Source::Control(element) => act::way_to_press(element, &found.control),
+            Source::Picture(_) => Way::Mouse,
+        };
         let needs_approval = act::needs_approval(mode, &found.control, action, way);
-        act::permit(stopped, needs_approval, || {
+        stop.permit(needs_approval, || {
             act::approve(&window.title, &found.control, action)
         })?;
         // The window may have changed while the question was open.
-        if found.element.get_name().unwrap_or_default() != found.control.name {
+        if let Source::Control(element) = &found.source
+            && element.get_name().unwrap_or_default() != found.control.name
+        {
             bail!("the control changed before it could be used; read the window again");
         }
         let handle = input::active_part(window.handle()?);
         input::bring_to_front(handle);
-        if !announce(&action.describe(label), stopped, || found.area())? {
+        if !announce(&action.describe(label), stop, || found.area())? {
             return Ok(format!("the person clicked \"{label}\" themselves"));
         }
-        if let Action::Scroll(direction, pages) = action {
-            let area = self.scrollable_around(&found.element, direction);
-            return scroll(handle, area, &found.element, direction, pages);
+        match &found.source {
+            Source::Picture(spot) => spot.mouse(mouse_for(action)?, || {
+                if overlay::esc_pressed() {
+                    return Err(stop.stopped());
+                }
+                stop.check()
+            })?,
+            Source::Control(element) => {
+                if let Action::Scroll(direction, pages) = action {
+                    let area = self.scrollable_around(element, direction);
+                    stop.check()?;
+                    return scroll(handle, area, element, direction, pages);
+                }
+                act::perform(handle, element, action, way, stop)?;
+            }
         }
-        act::perform(handle, &found.element, action, way)?;
         Ok(format!(
             "done: used \"{label}\". Read the window again to check the result"
         ))
@@ -331,19 +464,20 @@ impl Ui {
         direction: Direction,
         pages: u32,
         mode: Mode,
-        stopped: &mut bool,
+        stop: &mut Stop,
     ) -> Result<String> {
         act::check_mode(mode)?;
         let what = Action::Scroll(direction, pages).describe(&window.title);
-        act::permit(stopped, mode != Mode::Do, || {
+        stop.permit(mode != Mode::Do, || {
             act::ask(&format!("AnyGuide wants to {what}"))
         })?;
         let handle = input::active_part(window.handle()?);
         input::bring_to_front(handle);
-        if !announce(&what, stopped, || window.area())? {
+        if !announce(&what, stop, || window.area())? {
             bail!("the person is using that window, so nothing was scrolled; read it again");
         }
         let area = self.largest_scrollable(window, direction);
+        stop.check()?;
         scroll(handle, area, &window.element, direction, pages)
     }
 
@@ -353,7 +487,7 @@ impl Ui {
         window: &Window,
         keys: &Keys,
         mode: Mode,
-        stopped: &mut bool,
+        stop: &mut Stop,
     ) -> Result<String> {
         act::check_mode(mode)?;
         // Decided before asking, so that a dialog that pops up afterwards does
@@ -364,18 +498,19 @@ impl Ui {
             system::window_title(handle)
         );
         let needs_approval = mode != Mode::Do || !keys.harmless_in(&window.exe);
-        act::permit(stopped, needs_approval, || {
+        stop.permit(needs_approval, || {
             act::ask(&format!("AnyGuide wants to {what}"))
         })?;
         if !input::bring_to_front(handle) {
             bail!("that window could not be brought to the front; ask the person to click on it");
         }
-        if !announce(&what, stopped, || window.area())? {
+        if !announce(&what, stop, || window.area())? {
             bail!("the person is using that window, so no keys were sent; read it again");
         }
         if !keys.safe_in_password_field() && self.in_password_field() {
             bail!("the cursor may be in a password field; ask the person to press {keys}");
         }
+        stop.check()?;
         input::press_keys(handle, keys)?;
         Ok(format!(
             "done: pressed {keys}. Read the window again to check the result"
@@ -417,39 +552,68 @@ impl Ui {
     }
 
     fn pick(&self, window: &Window, target: &str, id: Option<&str>) -> Result<Found> {
-        let mut found = self.scan(window)?;
-        if let Some(id) = id {
-            found.retain(|f| f.id() == id);
-            // Lists reuse ids for other rows when they scroll.
-            found.retain(|f| f.control.score(target) >= search::CONFIDENT);
-            if found.len() != 1 {
-                bail!("\"{target}\" with that id is no longer on screen; read the window again");
-            }
-            return Ok(found.remove(0));
+        if id.is_some_and(spots::is_spot_id) {
+            let spots = self.read_picture(window)?.spots;
+            return choose(spots.into_iter().map(Found::from).collect(), target, id);
         }
-        let scores = found.iter().map(|f| f.control.score(target));
-        let best = scores.max().unwrap_or(0);
-        if best < search::CONFIDENT {
-            bail!("nothing in this window matches \"{target}\"");
+        let found = self.scan_in_front(window)?;
+        let known = found
+            .iter()
+            .any(|f| f.control.score(target) >= search::CONFIDENT);
+        if known || id.is_some() {
+            return choose(found, target, id);
         }
-        found.retain(|f| f.control.score(target) == best);
-        // Pointing at the wrong one is worse than asking.
-        if found.len() > 1 {
-            let list: Vec<String> = found
-                .iter()
-                .map(|f| {
-                    let (kind, label) = (&f.control.kind, f.control.label());
-                    let place = match f.group.as_str() {
-                        "" => String::new(),
-                        group => format!(" in \"{group}\""),
-                    };
-                    format!("{kind} \"{label}\"{place} (id {})", f.id())
-                })
-                .collect();
-            bail!("several controls match \"{target}\": {}", list.join(", "));
+        let text = self.read_picture(window);
+        let text =
+            text.with_context(|| format!("no control in this window matches \"{target}\""))?;
+        if text.spots.is_empty() {
+            bail!("no control matches \"{target}\". {}", text.note);
         }
-        Ok(found.remove(0))
+        choose(
+            text.spots.into_iter().map(Found::from).collect(),
+            target,
+            None,
+        )
     }
+}
+
+/// The one thing that is meant, or an error that lists the choices.
+fn choose(mut found: Vec<Found>, target: &str, id: Option<&str>) -> Result<Found> {
+    if let Some(id) = id {
+        found.retain(|f| f.id() == id);
+        // Lists reuse ids for other rows when they scroll.
+        found.retain(|f| f.control.score(target) >= search::CONFIDENT);
+        if found.len() != 1 {
+            bail!("\"{target}\" with that id is no longer on screen; read the window again");
+        }
+        return Ok(found.remove(0));
+    }
+    let scores = found.iter().map(|f| f.control.score(target));
+    let best = scores.max().unwrap_or(0);
+    if best < search::CONFIDENT {
+        bail!("nothing in this window matches \"{target}\"");
+    }
+    found.retain(|f| f.control.score(target) == best);
+    // Pointing at the wrong one is worse than asking.
+    if found.len() > 1 {
+        let list: Vec<String> = found
+            .iter()
+            .map(|f| {
+                let (kind, label) = (&f.control.kind, f.control.label());
+                let place = match f.group.as_str() {
+                    "" => String::new(),
+                    group => format!(" in \"{group}\""),
+                };
+                format!("{kind} \"{label}\"{place} (id {})", f.id())
+            })
+            .collect();
+        bail!("several controls match \"{target}\": {}", list.join(", "));
+    }
+    Ok(found.remove(0))
+}
+
+fn is_nearly_empty(found: &[Found]) -> bool {
+    found.iter().filter(|f| !f.in_title_bar).count() < FEW_CONTROLS
 }
 
 /// The controls that belong to the app rather than to the person using it.
@@ -461,8 +625,13 @@ pub fn for_map(window: &Window, found: &[Found]) -> Vec<Control> {
         .collect()
 }
 
-/// Asks again and again until there is an answer or time is up.
-fn wait_until<T>(timeout: Duration, mut check: impl FnMut() -> Option<T>) -> Option<T> {
+/// Asks again and again until there is an answer, time is up or the person
+/// stops it.
+fn wait_until<T>(
+    timeout: Duration,
+    stop: &Stop,
+    mut check: impl FnMut() -> Option<T>,
+) -> Option<T> {
     let started = Instant::now();
     loop {
         let asked = Instant::now();
@@ -474,23 +643,21 @@ fn wait_until<T>(timeout: Duration, mut check: impl FnMut() -> Option<T>) -> Opt
         if started.elapsed() + rest >= timeout {
             return None;
         }
-        std::thread::sleep(rest);
+        let resting = Instant::now();
+        while resting.elapsed() < rest {
+            if stop.requested() {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 }
 
-/// Shows what is about to happen. Returns false if the person clicked there
-/// themselves, and fails if they pressed Esc.
-fn announce(what: &str, stopped: &mut bool, locate: impl FnMut() -> Option<Area>) -> Result<bool> {
+/// Shows what is about to happen, so that it can be stopped. Returns false if
+/// the person clicked there themselves.
+fn announce(what: &str, stop: &mut Stop, locate: impl FnMut() -> Option<Area>) -> Result<bool> {
     let notice = format!("AnyGuide will {what}. Press Esc to stop.");
-    match overlay::glow(&notice, act::WARNING_TIME, locate)? {
-        Outcome::TimedOut => Ok(true),
-        Outcome::Clicked => Ok(false),
-        Outcome::Gone => bail!("it disappeared from the screen; read the window again"),
-        Outcome::Dismissed => {
-            *stopped = true;
-            bail!("the person pressed Esc to stop; do not continue without asking them");
-        }
-    }
+    stop.warn(|stop| overlay::glow(&notice, act::WARNING_TIME, stop, locate))
 }
 
 fn scrollable(element: &UIElement, direction: Direction) -> Option<UIScrollPattern> {
@@ -500,6 +667,28 @@ fn scrollable(element: &UIElement, direction: Direction) -> Option<UIScrollPatte
         Direction::Left | Direction::Right => pattern.is_horizontally_scrollable(),
     };
     moves.unwrap_or(false).then_some(pattern)
+}
+
+fn wheel(direction: Direction, pages: u32) -> Mouse {
+    // About a page in most apps.
+    let notches = pages as i32 * 5;
+    match direction {
+        Direction::Up => Mouse::Wheel(-notches),
+        Direction::Down => Mouse::Wheel(notches),
+        Direction::Left => Mouse::SideWheel(-notches),
+        Direction::Right => Mouse::SideWheel(notches),
+    }
+}
+
+/// How to do something to text in a picture, where only the mouse can help.
+fn mouse_for(action: Action) -> Result<Mouse> {
+    Ok(match action {
+        Action::Press => Mouse::Click,
+        Action::RightClick => Mouse::RightClick,
+        Action::DoubleClick => Mouse::DoubleClick,
+        Action::Scroll(direction, pages) => wheel(direction, pages),
+        Action::Type(_) => bail!("text in a picture cannot be typed into"),
+    })
 }
 
 /// Asks the app to scroll. The real wheel over `element` is only for apps that
@@ -517,15 +706,7 @@ fn scroll(
         if kind.is_ok_and(|k| ["ComboBox", "Slider", "Spinner"].contains(&k.as_str())) {
             bail!("the wheel would change the value of that control; scroll something else");
         }
-        // About a page in most apps.
-        let notches = pages as i32 * 5;
-        let wheel = match direction {
-            Direction::Up => Mouse::Wheel(-notches),
-            Direction::Down => Mouse::Wheel(notches),
-            Direction::Left => Mouse::SideWheel(-notches),
-            Direction::Right => Mouse::SideWheel(notches),
-        };
-        act::mouse(window, element, wheel)?;
+        act::mouse(window, element, wheel(direction, pages))?;
         return Ok(format!(
             "turned the mouse wheel {way}. Read the window again to check the result"
         ));
@@ -610,11 +791,10 @@ fn cached_kind(element: &UIElement) -> String {
 
 fn describe_control(
     element: UIElement,
-    group: String,
-    in_content: bool,
+    kind: String,
+    around: Around,
     place: usize,
 ) -> Option<Found> {
-    let kind = cached_kind(&element);
     if !USEFUL.contains(&kind.as_str()) || element.is_cached_offscreen().unwrap_or(false) {
         return None;
     }
@@ -635,10 +815,11 @@ fn describe_control(
     };
     (!control.label().is_empty()).then_some(Found {
         control,
-        group,
-        in_content,
+        group: around.group,
+        in_content: around.in_content,
+        in_title_bar: around.in_title_bar,
         place,
-        element,
+        source: Source::Control(element),
     })
 }
 
@@ -654,20 +835,33 @@ fn visible_area(r: &Rect) -> Option<Area> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+
     use super::*;
 
     #[test]
     fn waiting_ends_with_an_answer_or_in_time() {
         let mut tries = 0;
-        let answer = wait_until(Duration::from_secs(5), || {
+        let answer = wait_until(Duration::from_secs(5), &Stop::default(), || {
             tries += 1;
             (tries == 2).then_some("here")
         });
         assert_eq!(answer, Some("here"));
 
         let started = Instant::now();
-        assert!(wait_until(Duration::from_millis(250), || None::<()>).is_none());
+        assert!(wait_until(Duration::from_millis(250), &Stop::default(), || None::<()>).is_none());
         assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn stop_ends_the_waiting() {
+        let button = Arc::new(AtomicBool::new(true));
+        let mut stop = Stop::default();
+        stop.listen_to(button);
+        let started = Instant::now();
+        let answer = wait_until(Duration::from_secs(30), &stop, || None::<()>);
+        assert!(answer.is_none() && started.elapsed() < Duration::from_secs(5));
     }
 
     #[test]

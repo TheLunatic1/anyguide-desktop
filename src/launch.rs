@@ -1,9 +1,11 @@
 //! Opens installed apps by the name shown in the Start menu.
 
+use std::os::windows::process::CommandExt;
 use std::process::Command;
 
 use anyhow::{Context, Result};
 use serde::Deserialize;
+use windows::Win32::System::Threading::CREATE_NO_WINDOW;
 
 use crate::search;
 
@@ -48,6 +50,7 @@ pub fn start(app: &StartApp) -> Result<()> {
 fn installed() -> Result<Vec<StartApp>> {
     let output = Command::new("powershell.exe")
         .args(["-NoProfile", "-NonInteractive", "-Command", LIST_APPS])
+        .creation_flags(CREATE_NO_WINDOW.0)
         .output()
         .context("could not list installed apps")?;
     serde_json::from_slice(&output.stdout).context("could not read the list of installed apps")

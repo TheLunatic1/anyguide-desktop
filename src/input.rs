@@ -227,15 +227,13 @@ pub fn press_keys(window: HWND, keys: &Keys) -> Result<()> {
     send(&down.chain(up).collect::<Vec<_>>())
 }
 
-/// Types in small pieces and stops as soon as `still_there` says no, so a long
-/// text does not spill into another window or field.
-pub fn type_text(window: HWND, text: &str, still_there: impl Fn() -> bool) -> Result<()> {
+/// Types in small pieces and stops as soon as `check` fails, so a long text
+/// does not spill into another window or field.
+pub fn type_text(window: HWND, text: &str, mut check: impl FnMut() -> Result<()>) -> Result<()> {
     let characters: Vec<char> = text.chars().filter(|c| *c != '\r').collect();
     for piece in characters.chunks(20) {
         check_keyboard(window)?;
-        if !still_there() {
-            bail!("the field lost the cursor, so typing stopped; read the window again");
-        }
+        check()?;
         let mut events = Vec::new();
         for c in piece {
             if *c == '\n' {
@@ -252,6 +250,11 @@ pub fn type_text(window: HWND, text: &str, still_there: impl Fn() -> bool) -> Re
         std::thread::sleep(Duration::from_millis(30));
     }
     Ok(())
+}
+
+/// Whether a click there would reach this very window.
+pub fn is_on_top(window: HWND, x: i32, y: i32) -> bool {
+    unsafe { GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT) == window }
 }
 
 pub fn mouse(window: HWND, x: i32, y: i32, action: Mouse) -> Result<()> {
@@ -426,7 +429,7 @@ mod tests {
         // No window has this handle, so it can never be in front.
         let nowhere = HWND(1 as _);
         assert!(press_keys(nowhere, &Keys::parse("Tab").unwrap()).is_err());
-        assert!(type_text(nowhere, "hello", || true).is_err());
+        assert!(type_text(nowhere, "hello", || Ok(())).is_err());
         assert!(mouse(nowhere, 0, 0, Mouse::Click).is_err());
     }
 }

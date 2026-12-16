@@ -15,6 +15,8 @@ const PERSONAL: &[&str] = &[
     "Hyperlink",
     "ListItem",
     "TabItem",
+    // Read from a picture, so it can be anything.
+    crate::ui::TEXT,
     "TreeItem",
 ];
 
@@ -257,6 +259,7 @@ mod tests {
         let personal = [
             control("ListItem", "salary.xlsx"),
             control("TabItem", "Inbox"),
+            control("Text", "Save"),
         ];
         assert_eq!(store.save(&app("1"), &personal).unwrap(), 0);
         assert_eq!(store.apps().unwrap()[0].controls, 0);

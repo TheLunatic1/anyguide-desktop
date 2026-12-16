@@ -7,6 +7,7 @@ mod launch;
 mod mcp;
 mod overlay;
 mod search;
+mod spots;
 mod store;
 mod system;
 mod ui;
@@ -104,7 +105,7 @@ fn main() -> Result<()> {
             let ui = ui::Ui::new()?;
             let window = ui.find_window(&window)?;
             let timeout = Duration::from_secs(timeout);
-            let outcome = ui.show(&window, &target, None, &say, timeout)?;
+            let outcome = ui.show(&window, &target, None, &say, timeout, &act::Stop::default())?;
             println!("{}", outcome.as_str());
         }
         Command::Maps => {
@@ -138,7 +139,14 @@ fn main() -> Result<()> {
 fn act(window: &str, target: &str, action: act::Action) -> Result<()> {
     let ui = ui::Ui::new()?;
     let window = ui.find_window(window)?;
-    let done = ui.act(&window, target, None, action, act::Mode::Help, &mut false)?;
+    let done = ui.act(
+        &window,
+        target,
+        None,
+        action,
+        act::Mode::Help,
+        &mut act::Stop::default(),
+    )?;
     println!("{done}");
     Ok(())
 }

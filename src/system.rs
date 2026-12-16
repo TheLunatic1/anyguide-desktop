@@ -2,7 +2,7 @@
 
 use std::ffi::c_void;
 
-use windows::Win32::Foundation::{CloseHandle, HWND};
+use windows::Win32::Foundation::{CloseHandle, HWND, RECT};
 use windows::Win32::Globalization::GetUserDefaultLocaleName;
 use windows::Win32::Storage::FileSystem::{
     GetFileVersionInfoSizeW, GetFileVersionInfoW, VS_FIXEDFILEINFO, VerQueryValueW,
@@ -14,9 +14,11 @@ use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowExW, GetWindowTextW, GetWindowThreadProcessId,
+    FindWindowExW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
 };
 use windows::core::{PCWSTR, PWSTR, w};
+
+use crate::overlay::Area;
 
 /// Without this, coordinates are wrong on scaled displays.
 pub fn enable_dpi_awareness() {
@@ -59,6 +61,23 @@ fn children(parent: Option<HWND>) -> impl Iterator<Item = HWND> {
     let class = w!("Windows.UI.Core.CoreWindow");
     let next = move |after| unsafe { FindWindowExW(parent, after, class, None).ok() };
     std::iter::successors(next(None), move |last| next(Some(*last)))
+}
+
+/// Where a window is, or nothing if it is closed or minimized.
+pub fn window_area(window: HWND) -> Option<Area> {
+    let mut r = RECT::default();
+    unsafe {
+        if IsIconic(window).as_bool() {
+            return None;
+        }
+        GetWindowRect(window, &mut r).ok()?;
+    }
+    Some(Area {
+        left: r.left,
+        top: r.top,
+        right: r.right,
+        bottom: r.bottom,
+    })
 }
 
 pub fn window_title(window: HWND) -> String {

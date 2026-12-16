@@ -4,9 +4,11 @@
 //! on screen first, Esc stops it, and approval is asked in a Windows dialog
 //! rather than through the AI.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use clap::ValueEnum;
 use uiautomation::UIElement;
 use uiautomation::patterns::{
@@ -21,8 +23,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{HSTRING, w};
 
 use crate::input::{self, Mouse};
+use crate::overlay::Outcome;
 use crate::search;
-use crate::ui::Control;
+use crate::ui::{Control, TEXT};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, ValueEnum)]
 pub enum Mode {
@@ -143,6 +146,8 @@ pub fn needs_approval(mode: Mode, control: &Control, action: Action, way: Way) -
     let item = ITEMS.contains(&control.kind.as_str());
     match (mode, action) {
         (Mode::Teach | Mode::Help, _) => true,
+        // Read from a picture: nobody knows what is really under it.
+        _ if control.kind == TEXT => true,
         // Text stays in the field until something else submits it, unless it
         // contains a line break, which many apps treat as "send". A tab can
         // move on to the next field.
@@ -173,16 +178,75 @@ pub fn check_mode(mode: Mode) -> Result<()> {
     Ok(())
 }
 
-/// The gate every action passes. After Esc even a harmless one has to ask, and
-/// only a yes clears that.
-pub fn permit(stopped: &mut bool, needs_approval: bool, ask: impl FnOnce() -> bool) -> Result<()> {
-    if *stopped || needs_approval {
-        if !ask() {
-            bail!("the person did not allow this; ask them what they want instead");
-        }
-        *stopped = false;
+/// A password field cannot be recognised in a picture, so text found there is
+/// never typed into.
+pub fn check_target(control: &Control, action: Action) -> Result<()> {
+    if control.kind == TEXT && matches!(action, Action::Type(_)) {
+        bail!("AnyGuide cannot type into text it read from a picture; ask the person to do it");
     }
     Ok(())
+}
+
+/// Whether the person wants everything to stop, by Esc or by a Stop button.
+#[derive(Default)]
+pub struct Stop {
+    /// The Stop button, if there is one. Whoever owns it also clears it.
+    button: Option<Arc<AtomicBool>>,
+    /// Set by a stop. The next action must be approved, and only a yes clears it.
+    ask_next: bool,
+}
+
+impl Stop {
+    pub fn listen_to(&mut self, button: Arc<AtomicBool>) {
+        // A stop that nobody has acted on yet must not get lost.
+        self.ask_next |= self.requested();
+        self.button = Some(button);
+    }
+
+    pub fn requested(&self) -> bool {
+        let button = self.button.as_ref();
+        button.is_some_and(|b| b.load(Ordering::SeqCst))
+    }
+
+    /// Records a stop and returns the error that ends the action.
+    pub fn stopped(&mut self) -> anyhow::Error {
+        self.ask_next = true;
+        anyhow!("the person stopped this; do not continue without asking them")
+    }
+
+    /// Fails if the Stop button was pressed.
+    pub fn check(&mut self) -> Result<()> {
+        if self.requested() {
+            return Err(self.stopped());
+        }
+        Ok(())
+    }
+
+    /// The gate every action passes. After a stop even a harmless one has to ask.
+    pub fn permit(&mut self, needs_approval: bool, ask: impl FnOnce() -> bool) -> Result<()> {
+        self.check()?;
+        if self.ask_next || needs_approval {
+            let allowed = ask();
+            // Stop may have been pressed while the question was open.
+            self.check()?;
+            if !allowed {
+                bail!("the person did not allow this; ask them what they want instead");
+            }
+            self.ask_next = false;
+        }
+        Ok(())
+    }
+
+    /// Runs the warning before an action. The action may go ahead only if this
+    /// returns true. False means the person clicked there themselves.
+    pub fn warn(&mut self, show: impl FnOnce(&Self) -> Result<Outcome>) -> Result<bool> {
+        match show(self)? {
+            Outcome::TimedOut => self.check().map(|()| true),
+            Outcome::Clicked => Ok(false),
+            Outcome::Gone => bail!("it disappeared from the screen; read the window again"),
+            Outcome::Dismissed => Err(self.stopped()),
+        }
+    }
 }
 
 pub fn approve(window: &str, control: &Control, action: Action) -> bool {
@@ -202,13 +266,19 @@ pub fn ask(what: &str) -> bool {
 
 /// Does what was allowed. Scrolling is separate, because it is the area around
 /// a control that scrolls.
-pub fn perform(window: HWND, element: &UIElement, action: Action, way: Way) -> Result<()> {
+pub fn perform(
+    window: HWND,
+    element: &UIElement,
+    action: Action,
+    way: Way,
+    stop: &mut Stop,
+) -> Result<()> {
     if !element.is_enabled().unwrap_or(false) {
         bail!("that control is disabled right now");
     }
     match action {
         Action::Press => press(window, element, way),
-        Action::Type(text) => type_text(window, element, text),
+        Action::Type(text) => type_text(window, element, text, stop),
         Action::RightClick => mouse(window, element, Mouse::RightClick),
         Action::DoubleClick => mouse(window, element, Mouse::DoubleClick),
         Action::Scroll(..) => bail!("a control cannot be scrolled by itself"),
@@ -245,7 +315,7 @@ fn press(window: HWND, element: &UIElement, way: Way) -> Result<()> {
 }
 
 /// Replaces what is in the field.
-fn type_text(window: HWND, element: &UIElement, text: &str) -> Result<()> {
+fn type_text(window: HWND, element: &UIElement, text: &str, stop: &mut Stop) -> Result<()> {
     if element.is_password().unwrap_or(true) {
         bail!("AnyGuide never types into password fields; ask the person to do it");
     }
@@ -267,7 +337,11 @@ fn type_text(window: HWND, element: &UIElement, text: &str) -> Result<()> {
         bail!("the text already in that field could not be replaced; ask the person to clear it");
     }
     input::type_text(window, text, || {
-        element.has_keyboard_focus().unwrap_or(false)
+        stop.check()?;
+        if !element.has_keyboard_focus().unwrap_or(false) {
+            bail!("the field lost the cursor, so typing stopped; read the window again");
+        }
+        Ok(())
     })
 }
 
@@ -290,7 +364,10 @@ fn select_all(element: &UIElement) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Instant;
+
     use super::*;
+    use crate::overlay::{self, Area};
 
     fn control(kind: &str, name: &str) -> Control {
         Control {
@@ -402,6 +479,33 @@ mod tests {
     }
 
     #[test]
+    fn text_from_a_picture_always_needs_approval() {
+        let scroll = Action::Scroll(Direction::Down, 1);
+        for name in ["Minimize", "Zoom in", "Delete", ""] {
+            let spot = control(TEXT, name);
+            for mode in [Mode::Teach, Mode::Help, Mode::Do] {
+                for action in [
+                    Action::Press,
+                    Action::RightClick,
+                    Action::DoubleClick,
+                    scroll,
+                ] {
+                    for way in [Way::Mouse, Way::Expand, Way::Select] {
+                        assert!(needs_approval(mode, &spot, action, way), "{name}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn text_from_a_picture_is_never_typed_into() {
+        assert!(check_target(&control(TEXT, "Name"), Action::Type("x")).is_err());
+        assert!(check_target(&control(TEXT, "Name"), Action::Press).is_ok());
+        assert!(check_target(&control("Edit", "Name"), Action::Type("x")).is_ok());
+    }
+
+    #[test]
     fn teach_mode_is_refused() {
         assert!(check_mode(Mode::Teach).is_err());
         assert!(check_mode(Mode::Do).is_ok());
@@ -409,18 +513,79 @@ mod tests {
 
     #[test]
     fn after_esc_the_next_action_asks() {
-        let mut stopped = true;
-        assert!(permit(&mut stopped, false, || false).is_err());
-        assert!(stopped, "a no must not clear the stop");
-        assert!(permit(&mut stopped, false, || true).is_ok());
-        assert!(!stopped);
+        let mut stop = Stop::default();
+        assert!(stop.warn(|_| Ok(Outcome::Dismissed)).is_err());
+        assert!(stop.permit(false, || false).is_err());
+        assert!(stop.ask_next, "a no must not clear the stop");
+        assert!(stop.permit(false, || true).is_ok());
         // Harmless again, so nobody is asked.
-        assert!(permit(&mut stopped, false, || panic!("asked")).is_ok());
+        assert!(stop.permit(false, || panic!("asked")).is_ok());
+    }
+
+    fn with_button() -> (Stop, Arc<AtomicBool>) {
+        let button = Arc::new(AtomicBool::new(false));
+        let mut stop = Stop::default();
+        stop.listen_to(button.clone());
+        (stop, button)
+    }
+
+    #[test]
+    fn stop_during_the_warning_cancels_the_action() {
+        let (mut stop, button) = with_button();
+        let presser = button.clone();
+        let started = Instant::now();
+        let area = Area {
+            left: -9,
+            top: -9,
+            right: -8,
+            bottom: -8,
+        };
+        let go = stop.warn(|stop| {
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(50));
+                presser.store(true, Ordering::SeqCst);
+            });
+            Ok(overlay::watch(WARNING_TIME, stop, || Some(area), |_, _| {}))
+        });
+        assert!(go.is_err(), "the action would have run");
+        assert!(started.elapsed() < WARNING_TIME, "it waited to the end");
+        // The app clears the button for the next task, but that one must ask.
+        button.store(false, Ordering::SeqCst);
+        assert!(stop.permit(false, || false).is_err());
+    }
+
+    #[test]
+    fn stop_in_the_last_moment_of_the_warning_counts() {
+        let (mut stop, button) = with_button();
+        let go = stop.warn(|_| {
+            button.store(true, Ordering::SeqCst);
+            Ok(Outcome::TimedOut)
+        });
+        assert!(go.is_err());
+    }
+
+    #[test]
+    fn stop_beats_a_yes_in_the_dialog() {
+        let (mut stop, button) = with_button();
+        let answer = stop.permit(true, || {
+            button.store(true, Ordering::SeqCst);
+            true
+        });
+        assert!(answer.is_err());
+        assert!(stop.ask_next);
+    }
+
+    #[test]
+    fn a_stop_is_not_lost_with_a_new_button() {
+        let (mut stop, button) = with_button();
+        button.store(true, Ordering::SeqCst);
+        stop.listen_to(Arc::default());
+        assert!(stop.permit(false, || false).is_err());
     }
 
     #[test]
     fn a_no_stops_the_action() {
-        assert!(permit(&mut false, true, || false).is_err());
+        assert!(Stop::default().permit(true, || false).is_err());
     }
 
     #[test]

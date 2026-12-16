@@ -73,6 +73,12 @@ pub fn available_languages() -> Vec<String> {
     tags.map(|tag| tag.to_string_lossy()).collect()
 }
 
+pub fn can_read(tag: &str) -> bool {
+    Language::CreateLanguage(&HSTRING::from(tag))
+        .and_then(|language| OcrEngine::IsLanguageSupported(&language))
+        .unwrap_or(false)
+}
+
 fn engine(tag: &str) -> Result<OcrEngine> {
     let language = Language::CreateLanguage(&HSTRING::from(tag))
         .with_context(|| format!("\"{tag}\" is not a language tag"))?;
@@ -93,7 +99,7 @@ fn engine(tag: &str) -> Result<OcrEngine> {
 }
 
 /// The first language Windows itself is shown in, which most apps follow.
-fn display_language() -> Result<String> {
+pub fn display_language() -> Result<String> {
     let mut buffer = [0u16; 512];
     let (mut count, mut length) = (0, buffer.len() as u32);
     let list = PWSTR(buffer.as_mut_ptr());
