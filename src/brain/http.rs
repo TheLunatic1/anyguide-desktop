@@ -31,6 +31,7 @@ impl fmt::Display for Stopped {
 
 impl std::error::Error for Stopped {}
 
+#[derive(Clone)]
 pub struct Server {
     base: String,
     headers: Vec<(&'static str, String)>,
@@ -46,9 +47,11 @@ struct Answer {
 }
 
 /// Why an attempt failed, and how long to wait if trying again may help.
-struct Failure {
-    error: anyhow::Error,
-    retry: Option<Duration>,
+pub struct Failure {
+    pub error: anyhow::Error,
+    pub retry: Option<Duration>,
+    /// Nothing if the server could not be asked at all.
+    pub status: Option<u16>,
 }
 
 impl Server {
@@ -114,15 +117,32 @@ impl Server {
         self.local
     }
 
-    /// How many tokens Ollama gives a loaded model. Other servers do not have
-    /// this address, so any failure just means "unknown".
-    pub fn ollama_context(&self, model: &str, stop: &AtomicBool) -> Option<u64> {
-        let url = format!("{}/api/ps", self.base.strip_suffix("/v1")?);
-        let loaded = self.attempt(&url, None, stop).ok()?.ok()?;
-        let latest = format!("{model}:latest");
-        let mut models = loaded["models"].as_array()?.iter();
-        let entry = models.find(|m| m["name"] == model || m["name"] == latest.as_str())?;
-        entry["context_length"].as_u64()
+    pub fn has_key(&self) -> bool {
+        self.key.is_some()
+    }
+
+    /// The same server without the end of its address, if it ends like that.
+    pub fn without_path(&self, path: &str) -> Option<Self> {
+        let base = self.base.strip_suffix(path)?.to_owned();
+        Some(Self {
+            base,
+            ..self.clone()
+        })
+    }
+
+    /// Asks once. The outer error means stop was pressed.
+    pub fn try_get(&self, path: &str, stop: &AtomicBool) -> Result<Result<Value, Failure>> {
+        self.attempt(path, None, stop)
+    }
+
+    /// Asks once. The outer error means stop was pressed.
+    pub fn try_post(
+        &self,
+        path: &str,
+        body: &Value,
+        stop: &AtomicBool,
+    ) -> Result<Result<Value, Failure>> {
+        self.attempt(path, Some(body.to_string()), stop)
     }
 
     pub fn get(&self, path: &str, stop: &AtomicBool) -> Result<Value> {
@@ -135,8 +155,7 @@ impl Server {
 
     /// Tries once more if the problem looks temporary.
     fn send(&self, path: &str, body: Option<String>, stop: &AtomicBool) -> Result<Value> {
-        let url = format!("{}{path}", self.base);
-        let failure = match self.attempt(&url, body.clone(), stop)? {
+        let failure = match self.attempt(path, body.clone(), stop)? {
             Ok(value) => return Ok(value),
             Err(failure) => failure,
         };
@@ -150,18 +169,18 @@ impl Server {
             }
             thread::sleep(TICK);
         }
-        self.attempt(&url, body, stop)?.map_err(|f| f.error)
+        self.attempt(path, body, stop)?.map_err(|f| f.error)
     }
 
     /// The outer error means stop was pressed; the inner one is a failure.
     fn attempt(
         &self,
-        url: &str,
+        path: &str,
         body: Option<String>,
         stop: &AtomicBool,
     ) -> Result<Result<Value, Failure>> {
         let (agent, headers) = (self.agent.clone(), self.headers.clone());
-        let url = url.to_owned();
+        let url = format!("{}{path}", self.base);
         let (sender, receiver) = mpsc::channel();
         // A model can take minutes to answer. On its own thread, the request
         // can be left behind as soon as the person presses stop.
@@ -188,6 +207,7 @@ impl Server {
                     self.base
                 ),
                 retry: None,
+                status: Some(200),
             });
         }
         let body = body.unwrap_or_default();
@@ -205,6 +225,11 @@ impl Server {
         let problem = match answer.status {
             _ if no_credit => {
                 "your AI account has no credit left; add some, or use a free local model".into()
+            }
+            400 if detail.contains("support tool") => {
+                "this AI model cannot use tools, which AnyGuide needs; choose another one in the \
+                 settings"
+                    .into()
             }
             _ if too_long => {
                 "there is too much text for this AI model; start a new task, or raise the \
@@ -236,6 +261,7 @@ impl Server {
         Err(Failure {
             error,
             retry: temporary.then_some(wait),
+            status: Some(answer.status),
         })
     }
 
@@ -267,6 +293,7 @@ impl Server {
         Failure {
             error: anyhow!(message),
             retry: dropped.then_some(Duration::from_secs(1)),
+            status: None,
         }
     }
 }
@@ -364,7 +391,12 @@ mod tests {
                 r#"{"error":{"message":"model demo missing"}}"#,
                 "model demo missing",
             ),
-            (400, r#"{"error":"no tools for secret"}"#, "no tools"),
+            (400, r#"{"error":"bad request by secret"}"#, "bad request"),
+            (
+                400,
+                r#"{"error":"demo does not support tools"}"#,
+                "choose another",
+            ),
             (
                 500,
                 r#"{"error":"exceeds context size"}"#,

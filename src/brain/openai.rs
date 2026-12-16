@@ -1,4 +1,4 @@
-//! The chat completions format that Ollama, LM Studio and many others speak.
+//! The chat completions format that LM Studio and many others speak.
 
 use std::sync::atomic::AtomicBool;
 
@@ -6,23 +6,19 @@ use anyhow::{Result, bail};
 use serde_json::{Map, Value, json};
 
 use super::http::Server;
-use super::{Call, End, Model, Reply, ToolResult};
+use super::{Call, End, Model, Reply, ToolResult, history};
 
 /// Local models often have small memories, so old results go early.
-const MAX_RESULT_CHARS: usize = 30_000;
-const KEEP_RESULTS: usize = 3;
-const REMOVED: &str = "[old result removed; use the tool again if you need it]";
-/// Room for the rules, the tools and a few windows.
-const ENOUGH_CONTEXT: u64 = 16_000;
+const MAX_RESULTS: usize = 24_000;
 
 pub struct OpenAi<'a> {
     server: Server,
     model: String,
     system: Value,
-    tools: Vec<Value>,
+    tools: Value,
     messages: &'a mut Vec<Value>,
     hinted: &'a mut bool,
-    /// Size of the last request: tokens as the server counted them, and letters.
+    /// Size of the last request: tokens as the server counted them, and bytes.
     last: Option<(u64, u64)>,
 }
 
@@ -41,6 +37,20 @@ fn with_path(base: &str) -> String {
     }
 }
 
+/// The tool list in the form that Ollama's own format uses as well.
+pub fn tools(tools: &Value) -> Value {
+    let tools = tools.as_array().into_iter().flatten();
+    tools
+        .map(|tool| {
+            json!({ "type": "function", "function": {
+                "name": tool["name"],
+                "description": tool["description"],
+                "parameters": tool["inputSchema"],
+            }})
+        })
+        .collect()
+}
+
 impl<'a> OpenAi<'a> {
     pub fn new(
         server: Server,
@@ -50,93 +60,57 @@ impl<'a> OpenAi<'a> {
         messages: &'a mut Vec<Value>,
         hinted: &'a mut bool,
     ) -> Self {
-        let tools = tools
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(|tool| {
-                json!({ "type": "function", "function": {
-                    "name": tool["name"],
-                    "description": tool["description"],
-                    "parameters": tool["inputSchema"],
-                }})
-            })
-            .collect();
         Self {
             server,
             model: model.into(),
             system: json!({ "role": "system", "content": system }),
-            tools,
+            tools: self::tools(tools),
             messages,
             hinted,
             last: None,
         }
     }
 
-    /// The context size cannot be set in this format, and servers such as
-    /// Ollama drop the oldest messages without saying so when it is too small.
-    /// Returns advice, once, if that is happening or about to.
-    fn context_hint(&mut self, tokens: Option<u64>, stop: &AtomicBool) -> Option<String> {
-        if *self.hinted {
+    /// The context size cannot be set in this format, and some servers drop the
+    /// oldest messages without saying so when it is too small. Returns advice,
+    /// once, if that seems to have happened.
+    fn context_hint(&mut self, tokens: Option<u64>) -> Option<String> {
+        let now = (
+            tokens.unwrap_or(0),
+            self.messages.iter().map(history::size).sum::<usize>() as u64,
+        );
+        let last = self.last.replace(now)?;
+        if *self.hinted || !lost_messages(last, now) {
             return None;
         }
-        let letters = self.messages.iter().map(size).sum::<usize>() as u64;
-        let first = self.last.is_none();
-        let shrank = match (self.last, tokens) {
-            (Some(last), Some(tokens)) => lost_messages(last, (tokens, letters)),
-            _ => false,
-        };
-        self.last = Some((tokens.unwrap_or(0), letters));
-        // Only known once the model is loaded, so not before the first reply.
-        let context = match first && self.server.is_local() {
-            true => self.server.ollama_context(&self.model, stop),
-            false => None,
-        };
-        let hint = match context {
-            Some(context) if context < ENOUGH_CONTEXT => format!(
-                "Ollama lets this model remember only {context} tokens, so it may forget what \
-                 you asked. In Ollama's settings, raise the context length to at least \
-                 {ENOUGH_CONTEXT}. It will use more memory."
-            ),
-            _ if shrank => "The AI server seems to have forgotten the start of this task. Raise \
-                            the context length in its settings, or start a new task."
-                .into(),
-            _ => return None,
-        };
         *self.hinted = true;
-        Some(hint)
+        let hint = "The AI server seems to have forgotten the start of this task. Raise the \
+                    context length in its settings, or start a new task.";
+        Some(hint.into())
     }
 }
 
 /// Nothing is ever taken out of a conversation between two requests, so the
-/// token count must grow. Generous, because a token is rarely over 8 letters
-/// and some models format older messages more briefly.
+/// token count must grow. Generous, because tokens can be long and some models
+/// format older messages more briefly.
 fn lost_messages(last: (u64, u64), now: (u64, u64)) -> bool {
-    let expected = last.0 + now.1.saturating_sub(last.1) / 8;
+    let expected = last.0 + now.1.saturating_sub(last.1) / 10;
     now.0 > 0 && now.0 * 4 < expected * 3
 }
 
 impl Model for OpenAi<'_> {
     fn add(&mut self, results: &[ToolResult]) {
-        for r in results {
-            // This format has no flag for failures.
-            let content = match r.failed {
-                true => format!("This failed. {}", r.text),
-                false => r.text.clone(),
-            };
-            self.messages
-                .push(json!({ "role": "tool", "tool_call_id": r.id, "content": content }));
-        }
+        let results = results.iter().map(history::tool_message);
+        self.messages.extend(results);
     }
 
     fn ask(&mut self, stop: &AtomicBool) -> Result<Reply> {
-        if trim(self.messages) {
+        if history::trim(self.messages, MAX_RESULTS) {
             self.last = None;
         }
-        let messages: Vec<&Value> = [&self.system].into_iter().chain(&*self.messages).collect();
         let request = json!({
             "model": self.model,
-            "messages": messages,
+            "messages": history::with_system(&self.system, self.messages),
             "tools": self.tools,
             "stream": false,
         });
@@ -181,7 +155,7 @@ impl Model for OpenAi<'_> {
             Some("length") => End::CutOff,
             _ => End::Finished,
         };
-        let hint = self.context_hint(answer["usage"]["prompt_tokens"].as_u64(), stop);
+        let hint = self.context_hint(answer["usage"]["prompt_tokens"].as_u64());
         let reply = Reply {
             text: text.into(),
             calls,
@@ -201,7 +175,7 @@ impl Model for OpenAi<'_> {
 
 /// Usually JSON inside a string, but some servers send the object itself.
 /// The error is the raw text.
-fn arguments(raw: &Value) -> Result<Value, String> {
+pub fn arguments(raw: &Value) -> Result<Value, String> {
     let parsed = match raw {
         Value::Null => Value::Object(Map::new()),
         Value::String(text) if text.trim().is_empty() => Value::Object(Map::new()),
@@ -212,28 +186,6 @@ fn arguments(raw: &Value) -> Result<Value, String> {
         true => Ok(parsed),
         false => Err(raw.to_string()),
     }
-}
-
-/// Once results add up, removes all but the newest. Doing it rarely, in one go,
-/// lets the server reuse its work on the unchanged start of the conversation.
-/// Returns whether anything was removed.
-fn trim(messages: &mut [Value]) -> bool {
-    let results: Vec<usize> = (0..messages.len())
-        .filter(|i| messages[*i]["role"] == "tool")
-        .collect();
-    let total: usize = results.iter().map(|i| size(&messages[*i])).sum();
-    let old = &results[..results.len().saturating_sub(KEEP_RESULTS)];
-    if total <= MAX_RESULT_CHARS || old.is_empty() {
-        return false;
-    }
-    for i in old {
-        messages[*i]["content"] = REMOVED.into();
-    }
-    true
-}
-
-fn size(message: &Value) -> usize {
-    message["content"].as_str().map_or(0, |c| c.chars().count())
 }
 
 #[cfg(test)]
@@ -269,20 +221,5 @@ mod tests {
         assert!(lost_messages((3_500, 10_000), (2_500, 18_000)));
         // Not every server counts tokens.
         assert!(!lost_messages((0, 0), (0, 10_000)));
-    }
-
-    #[test]
-    fn forgets_only_old_results() {
-        let result = json!({ "role": "tool", "content": "x".repeat(8_000) });
-        let mut messages = vec![json!({ "role": "user", "content": "goal" })];
-        messages.extend(vec![result.clone(); 3]);
-        assert!(!trim(&mut messages));
-        assert_eq!(messages[1], result);
-
-        messages.push(result.clone());
-        assert!(trim(&mut messages));
-        assert_eq!(messages[0]["content"], "goal");
-        assert_eq!(messages[1]["content"], REMOVED);
-        assert_eq!(messages[2..], [result.clone(), result.clone(), result]);
     }
 }

@@ -193,18 +193,19 @@ fn picks_a_sensible_model() {
 type Requests = Receiver<(String, Value)>;
 
 fn serve(replies: Vec<(u16, Value)>) -> (String, Requests) {
-    serve_with(json!(null), replies)
+    serve_with(None, replies)
 }
 
 /// Answers one request per reply and passes on each request's head and body.
-/// Questions about loaded models are answered with `loaded` and not counted.
-fn serve_with(loaded: Value, replies: Vec<(u16, Value)>) -> (String, Requests) {
+/// With `ollama`, it also says which models are running ("ps") and describes
+/// them by name ("show"). Those questions are not passed on.
+fn serve_with(ollama: Option<Value>, replies: Vec<(u16, Value)>) -> (String, Requests) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let (sender, requests) = channel();
     std::thread::spawn(move || {
-        let mut replies = replies.into_iter().peekable();
-        while replies.peek().is_some() {
+        let mut replies = replies.into_iter();
+        loop {
             let mut stream = BufReader::new(listener.accept().unwrap().0);
             let (mut head, mut length) = (String::new(), 0);
             loop {
@@ -220,13 +221,20 @@ fn serve_with(loaded: Value, replies: Vec<(u16, Value)>) -> (String, Requests) {
             }
             let mut body = vec![0; length];
             stream.read_exact(&mut body).unwrap();
-            let body = serde_json::from_slice(&body).unwrap_or_default();
-            let (status, reply) = match head.contains("/api/ps") {
-                true => (200, loaded.clone()),
-                false => {
-                    sender.send((head.to_lowercase(), body)).unwrap();
-                    replies.next().unwrap()
+            let body: Value = serde_json::from_slice(&body).unwrap_or_default();
+            let (status, reply) = if head.contains("/api/ps") {
+                match &ollama {
+                    Some(ollama) => (200, ollama["ps"].clone()),
+                    // Like LM Studio, which answers everything with 200.
+                    None => (200, json!({ "error": "Unexpected endpoint" })),
                 }
+            } else if head.contains("/api/show") {
+                let name = body["model"].as_str().unwrap();
+                (200, ollama.as_ref().unwrap()["show"][name].clone())
+            } else {
+                sender.send((head.to_lowercase(), body)).unwrap();
+                let nothing = (500, json!({ "error": "no more replies" }));
+                replies.next().unwrap_or(nothing)
             };
             let reply = reply.to_string();
             let length = reply.len();
@@ -421,12 +429,38 @@ fn stop_does_not_wait_for_a_slow_model() {
     assert!(started.elapsed() < Duration::from_secs(5));
 }
 
-const BOTH: [Provider; 2] = [Provider::Anthropic, Provider::OpenAiCompatible];
+const ALL: [Format; 3] = [Format::Anthropic, Format::OpenAi, Format::Ollama];
+
+impl Format {
+    fn provider(self) -> Provider {
+        match self {
+            Self::Anthropic => Provider::Anthropic,
+            _ => Provider::OpenAiCompatible,
+        }
+    }
+
+    fn serve(self, replies: Vec<(u16, Value)>) -> (String, Requests) {
+        let show = json!({ "demo-model": { "capabilities": ["tools"] } });
+        let ollama = json!({ "ps": { "models": [] }, "show": show });
+        serve_with((self == Self::Ollama).then_some(ollama), replies)
+    }
+}
 
 /// A model's reply: what it says, and an id for each tool it calls.
-fn reply(provider: Provider, text: &str, calls: &[&str]) -> (u16, Value) {
-    let body = match provider {
-        Provider::Anthropic => {
+fn reply(format: Format, text: &str, calls: &[&str]) -> (u16, Value) {
+    let body = match format {
+        Format::Ollama => {
+            let call = |id: &&str| {
+                let function = json!({ "name": "no_such_tool", "arguments": { "n": id } });
+                json!({ "id": id, "function": function })
+            };
+            let mut message = json!({ "role": "assistant", "content": text, "thinking": "Hm." });
+            if !calls.is_empty() {
+                message["tool_calls"] = calls.iter().map(call).collect();
+            }
+            json!({ "message": message, "done": true, "done_reason": "stop" })
+        }
+        Format::Anthropic => {
             let mut content = vec![
                 json!({ "type": "thinking", "thinking": "", "signature": "signed" }),
                 json!({ "type": "text", "text": text }),
@@ -436,7 +470,7 @@ fn reply(provider: Provider, text: &str, calls: &[&str]) -> (u16, Value) {
             ));
             json!({ "content": content, "stop_reason": "end_turn" })
         }
-        Provider::OpenAiCompatible => {
+        Format::OpenAi => {
             let mut message = json!({ "role": "assistant", "content": text });
             if !calls.is_empty() {
                 let call = |id: &&str| {
@@ -480,6 +514,9 @@ fn assert_valid(request: &Value) {
         let calls = message["tool_calls"].as_array().into_iter().flatten();
         let uses = blocks.iter().filter(|b| b["type"] == "tool_use");
         open.extend(calls.chain(uses).map(|c| c["id"].clone()));
+        if role == "tool" && message.get("tool_name").is_some() {
+            assert_eq!(message["tool_name"], "no_such_tool");
+        }
         let has_text = message["content"].as_str().is_some_and(|t| !t.is_empty());
         assert!(has_text || !blocks.is_empty() || !open.is_empty());
         last = role;
@@ -496,13 +533,13 @@ fn a_conversation_can_move_between_threads() {
 
 #[test]
 fn follow_ups_continue_the_conversation() {
-    for provider in BOTH {
-        let (base, requests) = serve(vec![
-            reply(provider, "Which file?", &[]),
-            reply(provider, "Looking.", &["a"]),
-            reply(provider, "Done.", &[]),
+    for format in ALL {
+        let (base, requests) = format.serve(vec![
+            reply(format, "Which file?", &[]),
+            reply(format, "Looking.", &["a"]),
+            reply(format, "Done.", &[]),
         ]);
-        let mut talk = Talk::new(provider, &base, "demo-model");
+        let mut talk = Talk::new(format.provider(), &base, "demo-model");
         assert_eq!(talk.say("Open my file").unwrap(), "Which file?");
         assert_eq!(talk.say("The second one").unwrap(), "Done.");
         let requests: Vec<_> = requests.try_iter().collect();
@@ -518,15 +555,18 @@ fn follow_ups_continue_the_conversation() {
 
 #[test]
 fn history_stays_valid_however_a_run_ends() {
-    for provider in BOTH {
-        let refusal = match provider {
-            Provider::Anthropic => json!({ "content": [], "stop_reason": "refusal" }),
-            Provider::OpenAiCompatible => {
-                json!({ "choices": [{ "finish_reason": "content_filter", "message": {} }] })
+    for format in ALL {
+        let refusal = match format {
+            Format::Anthropic => Some(json!({ "content": [], "stop_reason": "refusal" })),
+            Format::OpenAi => {
+                let choice = json!({ "finish_reason": "content_filter", "message": {} });
+                Some(json!({ "choices": [choice] }))
             }
+            // Local models decline in ordinary words.
+            Format::Ollama => None,
         };
-        let step = || reply(provider, "Next.", &["a", "b"]);
-        let endings = [
+        let step = || reply(format, "Next.", &["a", "b"]);
+        let mut endings = vec![
             ("stop before a tool", vec![step()], true),
             (
                 "error",
@@ -538,19 +578,15 @@ fn history_stays_valid_however_a_run_ends() {
                 vec![(400, json!({ "error": "bad" }))],
                 false,
             ),
-            ("refusal", vec![step(), (200, refusal)], false),
-            (
-                "empty answer",
-                vec![step(), reply(provider, " ", &[])],
-                false,
-            ),
+            ("empty answer", vec![step(), reply(format, " ", &[])], false),
             ("same failure", vec![step(), step(), step()], false),
         ];
+        endings.extend(refusal.map(|r| ("refusal", vec![step(), (200, r)], false)));
         for (name, mut replies, stop) in endings {
             let before = replies.len();
-            replies.push(reply(provider, "Fine.", &[]));
-            let (base, requests) = serve(replies);
-            let mut talk = Talk::new(provider, &base, "demo-model");
+            replies.push(reply(format, "Fine.", &[]));
+            let (base, requests) = format.serve(replies);
+            let mut talk = Talk::new(format.provider(), &base, "demo-model");
             talk.stop_when_said = stop;
             let _ = talk.say("First goal");
             talk.stop_when_said = false;
@@ -567,41 +603,42 @@ fn history_stays_valid_however_a_run_ends() {
 
 #[test]
 fn the_step_limit_counts_for_each_goal() {
-    for provider in BOTH {
+    for format in ALL {
         let ids: Vec<String> = (0..MAX_STEPS + 10).map(|i| format!("call{i}")).collect();
-        let mut replies: Vec<_> = ids.iter().map(|id| reply(provider, "", &[id])).collect();
-        replies.push(reply(provider, "Done.", &[]));
-        let (base, requests) = serve(replies);
-        let mut talk = Talk::new(provider, &base, "demo-model");
+        let mut replies: Vec<_> = ids.iter().map(|id| reply(format, "", &[id])).collect();
+        replies.push(reply(format, "Done.", &[]));
+        let (base, requests) = format.serve(replies);
+        let mut talk = Talk::new(format.provider(), &base, "demo-model");
         let answer = talk.say("A long task").unwrap();
         assert!(answer.contains("may not be finished"));
         assert_eq!(talk.say("Go on").unwrap(), "Done.");
-        requests.iter().for_each(|(_, body)| assert_valid(&body));
+        requests
+            .try_iter()
+            .for_each(|(_, body)| assert_valid(&body));
     }
 }
 
 #[test]
 fn a_changed_ai_does_not_get_the_old_conversation() {
-    for provider in BOTH {
-        let first = "http://127.0.0.1:1/v1";
-        let other = BOTH.into_iter().find(|p| *p != provider).unwrap();
-        // Another provider, and another server of the same kind.
-        for new in [other, provider] {
-            let (base, requests) = serve(vec![reply(new, "Who are you?", &[])]);
-            let mut talk = Talk::new(provider, first, "demo-model");
+    for old in ALL {
+        for new in ALL {
+            let first = "http://127.0.0.1:1/v1";
+            let (base, requests) = new.serve(vec![reply(new, "Who are you?", &[])]);
+            let mut talk = Talk::new(old.provider(), first, "demo-model");
             talk.conversation.messages = vec![
                 json!({ "role": "user", "content": "private" }),
                 json!({ "role": "assistant", "content": "Hello." }),
             ];
             talk.conversation.ai = Some(Ai {
                 config: talk.config.clone(),
+                format: old,
                 server: first.into(),
                 model: "demo-model".into(),
                 mode: talk.mode,
             });
-            talk.config.provider = new;
+            talk.config.provider = new.provider();
             talk.config.base_url = base;
-            talk.key = (new == Provider::Anthropic).then(|| "test-key".into());
+            talk.key = (new == Format::Anthropic).then(|| "test-key".into());
             talk.say("And now?").unwrap();
             let (_, body) = requests.recv().unwrap();
             assert_valid(&body);
@@ -614,14 +651,14 @@ fn a_changed_ai_does_not_get_the_old_conversation() {
 
 #[test]
 fn another_model_or_mode_keeps_the_words_but_not_the_thinking() {
-    let provider = Provider::Anthropic;
-    let (base, requests) = serve(vec![
-        reply(provider, "Looking.", &["a"]),
-        reply(provider, "Shown.", &[]),
-        reply(provider, "Same.", &[]),
-        reply(provider, "Doing it.", &[]),
+    let format = Format::Anthropic;
+    let (base, requests) = format.serve(vec![
+        reply(format, "Looking.", &["a"]),
+        reply(format, "Shown.", &[]),
+        reply(format, "Same.", &[]),
+        reply(format, "Doing it.", &[]),
     ]);
-    let mut talk = Talk::new(provider, &base, "demo-model");
+    let mut talk = Talk::new(format.provider(), &base, "demo-model");
     talk.say("Show me").unwrap();
     talk.say("Again").unwrap();
     talk.mode = Mode::Do;
@@ -636,31 +673,112 @@ fn another_model_or_mode_keeps_the_words_but_not_the_thinking() {
 
 #[test]
 fn a_chosen_model_is_kept_for_follow_ups() {
-    let provider = Provider::OpenAiCompatible;
-    let (base, requests) = serve(vec![
+    let format = Format::OpenAi;
+    let (base, requests) = format.serve(vec![
         (200, json!({ "data": [{ "id": "demo-model" }] })),
-        reply(provider, "One.", &[]),
-        reply(provider, "Two.", &[]),
+        reply(format, "One.", &[]),
+        reply(format, "Two.", &[]),
     ]);
-    let mut talk = Talk::new(provider, &base, "");
+    let mut talk = Talk::new(format.provider(), &base, "");
     talk.say("First").unwrap();
     talk.say("Second").unwrap();
     assert_eq!(requests.try_iter().nth(2).unwrap().1["model"], "demo-model");
 }
 
+/// What a test Ollama says about its models: name, tools, largest context.
+fn ollama(models: &[(&str, bool, u64)]) -> Value {
+    let mut show = json!({});
+    for (name, tools, most) in models {
+        let abilities = match tools {
+            true => json!(["completion", "tools"]),
+            false => json!(["completion"]),
+        };
+        let info = json!({ "general.architecture": "demo", "demo.context_length": most });
+        show[*name] = json!({ "capabilities": abilities, "model_info": info });
+    }
+    json!({ "ps": { "models": [] }, "show": show })
+}
+
 #[test]
-fn says_once_when_ollama_gives_too_little_memory() {
-    let provider = Provider::OpenAiCompatible;
-    let hints = |context: u64| {
-        let loaded = json!({ "models": [{ "name": "demo:latest", "context_length": context }] });
-        let replies = vec![reply(provider, "One.", &[]), reply(provider, "Two.", &[])];
-        let (base, _requests) = serve_with(loaded, replies);
-        let mut talk = Talk::new(provider, &base, "demo");
-        talk.say("First").unwrap();
-        talk.say("Second").unwrap();
-        let hint = |e: &&Event| matches!(e, Event::Said(t) if t.contains("4096 tokens"));
-        talk.events.iter().filter(hint).count()
+fn ollama_gets_its_own_format_and_one_context_size() {
+    let format = Format::Ollama;
+    let replies = vec![
+        reply(format, "Looking.", &["a"]),
+        reply(format, "One.", &[]),
+        reply(format, "Two.", &[]),
+    ];
+    let server = ollama(&[("demo-model", true, 128_000)]);
+    let (base, requests) = serve_with(Some(server), replies);
+    let mut talk = Talk::new(format.provider(), &base, "demo-model");
+    talk.say("First").unwrap();
+    talk.mode = Mode::Do;
+    talk.say("Second").unwrap();
+    let requests: Vec<_> = requests.try_iter().collect();
+    for (head, body) in &requests {
+        assert!(head.starts_with("post /api/chat "));
+        assert_eq!(body["options"]["num_ctx"], 16_000);
+        assert_eq!(body["stream"], false);
+        assert_valid(body);
+    }
+    let history = &requests[1].1["messages"];
+    assert_eq!(history[2]["thinking"], "Hm.", "sent back as it came");
+    assert!(history[2]["tool_calls"][0]["function"]["arguments"].is_object());
+}
+
+#[test]
+fn a_model_that_does_not_fit_gets_less_space_once() {
+    let format = Format::Ollama;
+    let full = || (500, json!({ "error": "model requires more system memory" }));
+    let server = || Some(ollama(&[("demo-model", true, 128_000)]));
+    let replies = vec![
+        full(),
+        reply(format, "One.", &[]),
+        reply(format, "Two.", &[]),
+    ];
+    let (base, requests) = serve_with(server(), replies);
+    let mut talk = Talk::new(format.provider(), &base, "demo-model");
+    assert_eq!(talk.say("First").unwrap(), "One.");
+    assert_eq!(talk.say("Second").unwrap(), "Two.");
+    let sizes = |requests: Requests| -> Vec<Value> {
+        let requests = requests.try_iter();
+        requests
+            .map(|(_, body)| body["options"]["num_ctx"].clone())
+            .collect()
     };
-    assert_eq!(hints(4_096), 1);
-    assert_eq!(hints(64_000), 0);
+    assert_eq!(sizes(requests), [16_000, 8_000, 8_000]);
+    let told = |e: &&Event| matches!(e, Event::Said(text) if text.contains("memory"));
+    assert_eq!(talk.events.iter().filter(told).count(), 1);
+
+    let (base, requests) = serve_with(server(), vec![full(), full(), full()]);
+    let mut talk = Talk::new(format.provider(), &base, "demo-model");
+    let error = talk.say("First").unwrap_err().to_string();
+    assert!(error.contains("more system memory"), "{error}");
+    assert_eq!(sizes(requests), [16_000, 8_000]);
+}
+
+#[test]
+fn says_which_models_can_use_tools() {
+    let list = |ids: &[&str]| {
+        let models: Vec<Value> = ids.iter().map(|id| json!({ "id": id })).collect();
+        (200, json!({ "data": models }))
+    };
+    let server = || ollama(&[("small", false, 8_000), ("able", true, 32_000)]);
+    let ids = ["big-cloud", "small", "able"];
+
+    let (base, _requests) = serve_with(Some(server()), vec![list(&ids)]);
+    let error = Talk::new(Provider::OpenAiCompatible, &base, "small").say("Hello");
+    let error = error.unwrap_err().to_string();
+    assert!(error.contains("small cannot use tools"), "{error}");
+    assert!(error.ends_with("settings: able"), "{error}");
+
+    // Left to choose, it takes one that works and stays on this PC.
+    let replies = vec![list(&ids), reply(Format::Ollama, "Hi.", &[])];
+    let (base, requests) = serve_with(Some(server()), replies);
+    let mut talk = Talk::new(Provider::OpenAiCompatible, &base, "");
+    talk.say("Hello").unwrap();
+    assert_eq!(requests.try_iter().nth(1).unwrap().1["model"], "able");
+
+    let (base, _requests) = serve_with(Some(server()), vec![list(&["small"])]);
+    let error = Talk::new(Provider::OpenAiCompatible, &base, "").say("Hello");
+    assert!(error.unwrap_err().to_string().contains("ollama pull"));
 }
