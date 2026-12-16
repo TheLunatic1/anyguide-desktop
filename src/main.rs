@@ -2,6 +2,7 @@
 
 mod act;
 mod brain;
+mod config;
 mod launch;
 mod mcp;
 mod overlay;
