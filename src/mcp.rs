@@ -55,6 +55,10 @@ impl Session {
         }
     }
 
+    pub fn mode(&self) -> Mode {
+        self.mode
+    }
+
     fn handle(&mut self, message: &Value) -> Option<Value> {
         // Messages without an id are notifications and get no answer.
         let id = message.get("id")?.clone();
@@ -143,7 +147,7 @@ fn error(id: Value, code: i32, message: &str) -> Value {
     json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
 }
 
-fn tools(mode: Mode) -> Value {
+pub fn tools(mode: Mode) -> Value {
     let window = json!({
         "type": "string",
         "description": "Part of the window title, or the program name"
