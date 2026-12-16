@@ -564,4 +564,47 @@ mod tests {
             assert_eq!(reply.unwrap()["result"]["isError"], true);
         }
     }
+
+    /// Opens a small window of its own and really types into it. Run with
+    /// `cargo test stop_during_the_warning -- --ignored`.
+    #[test]
+    #[ignore = "opens a window"]
+    fn stop_during_the_warning_prevents_the_action() {
+        const FORM: &str = "Add-Type -AssemblyName System.Windows.Forms; \
+            $f = New-Object Windows.Forms.Form; $f.Text = 'AnyGuide stop test'; \
+            $b = New-Object Windows.Forms.TextBox; $b.AccessibleName = 'Note'; \
+            $b.Dock = 'Top'; $f.Controls.Add($b); \
+            $b.add_TextChanged({ [Console]::Out.WriteLine($b.Text) }); \
+            [void]$f.ShowDialog()";
+        let mut form = std::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-STA", "-Command", FORM])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        std::thread::sleep(Duration::from_secs(4));
+
+        let write = |text: &str, stop: Arc<AtomicBool>| {
+            let mut session = Session::new(Mode::Do);
+            session.stop_when(stop);
+            let args = json!({ "window": "AnyGuide stop test", "target": "Note", "text": text });
+            session.call("type_text", &args)
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+        let button = stop.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(600));
+            button.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        let stopped = write("must not appear", stop);
+        let allowed = write("hello", Arc::default());
+        std::thread::sleep(Duration::from_millis(300));
+        form.kill().unwrap();
+        form.wait().unwrap();
+
+        let mut typed = String::new();
+        std::io::Read::read_to_string(&mut form.stdout.take().unwrap(), &mut typed).unwrap();
+        assert!(stopped.unwrap_err().to_string().contains("stopped"));
+        allowed.unwrap();
+        assert_eq!(typed.trim(), "hello");
+    }
 }
