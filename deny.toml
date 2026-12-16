@@ -11,7 +11,8 @@ targets = ["x86_64-pc-windows-msvc"]
 
 [advisories]
 # Known vulnerabilities fail for every crate. "Unmaintained" fails only for
-# crates AnyGuide uses directly.
+# crates AnyGuide uses directly. ttf-parser, which Iced needs, is one that only
+# Iced can replace.
 unmaintained = "workspace"
 yanked = "warn"
 ignore = []
@@ -30,7 +31,7 @@ allow = [
     "BSL-1.0",
     "Unlicense",
     "CC0-1.0",
-    # Unicode data tables (unicode-ident).
+    # Unicode data tables (unicode-ident and the ICU4X crates).
     "Unicode-3.0",
     # Mozilla's CA certificate list, as data (webpki-roots).
     "CDLA-Permissive-2.0",
@@ -39,6 +40,7 @@ unused-allowed-license = "allow"
 confidence-threshold = 0.8
 
 [bans]
+# Two versions of one crate are normal with Iced. Report them, do not fail.
 multiple-versions = "warn"
 # A plain `cargo build` must not need OpenSSL, CMake or NASM.
 deny = [
