@@ -1,0 +1,16 @@
+[package]
+name = "anyguide"
+version = "0.1.0"
+edition = "2024"
+description = "Shows you where to click, one step at a time, in any Windows app."
+license = "Apache-2.0"
+repository = "https://github.com/TheLunatic1/anyguide-desktop"
+
+[dependencies]
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive"] }
+rusqlite = { version = "0.44.0", features = ["bundled"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+uiautomation = "0.26.0"
+windows = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging", "Win32_UI_HiDpi", "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_Storage_FileSystem", "Win32_Globalization", "Win32_UI_Input_KeyboardAndMouse"] }

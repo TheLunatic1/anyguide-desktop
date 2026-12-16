@@ -1,0 +1,72 @@
+//! Small questions for Windows itself: program paths, versions, language.
+
+use std::ffi::c_void;
+
+use windows::Win32::Foundation::CloseHandle;
+use windows::Win32::Globalization::GetUserDefaultLocaleName;
+use windows::Win32::Storage::FileSystem::{
+    GetFileVersionInfoSizeW, GetFileVersionInfoW, VS_FIXEDFILEINFO, VerQueryValueW,
+};
+use windows::Win32::System::Threading::{
+    OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+};
+use windows::Win32::UI::HiDpi::{
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
+};
+use windows::core::{PCWSTR, PWSTR, w};
+
+/// Without this, coordinates are wrong on scaled displays.
+pub fn enable_dpi_awareness() {
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+}
+
+pub fn process_path(pid: u32) -> Option<String> {
+    let mut buffer = [0u16; 1024];
+    let mut length = buffer.len() as u32;
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let name = PWSTR(buffer.as_mut_ptr());
+        let result = QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, name, &mut length);
+        let _ = CloseHandle(process);
+        result.ok()?;
+    }
+    Some(String::from_utf16_lossy(&buffer[..length as usize]))
+}
+
+pub fn file_version(path: &str) -> Option<String> {
+    let wide: Vec<u16> = path.encode_utf16().chain([0]).collect();
+    let path = PCWSTR(wide.as_ptr());
+    let info = unsafe {
+        let size = GetFileVersionInfoSizeW(path, None);
+        if size == 0 {
+            return None;
+        }
+        let mut data = vec![0u8; size as usize];
+        GetFileVersionInfoW(path, None, size, data.as_mut_ptr() as *mut c_void).ok()?;
+        let mut value = std::ptr::null_mut();
+        let mut length = 0;
+        let data = data.as_ptr() as *const c_void;
+        let found = VerQueryValueW(data, w!("\\"), &mut value, &mut length);
+        if !found.as_bool() || (length as usize) < size_of::<VS_FIXEDFILEINFO>() {
+            return None;
+        }
+        (value as *const VS_FIXEDFILEINFO).read_unaligned()
+    };
+    let (high, low) = (info.dwFileVersionMS, info.dwFileVersionLS);
+    Some(format!(
+        "{}.{}.{}.{}",
+        high >> 16,
+        high & 0xFFFF,
+        low >> 16,
+        low & 0xFFFF
+    ))
+}
+
+pub fn user_language() -> String {
+    let mut buffer = [0u16; 85];
+    // The length includes the closing zero.
+    let length = unsafe { GetUserDefaultLocaleName(&mut buffer) };
+    String::from_utf16_lossy(&buffer[..(length - 1).max(0) as usize])
+}
