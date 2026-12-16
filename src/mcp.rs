@@ -138,14 +138,8 @@ impl Session {
                 let timeout = Duration::from_secs(seconds.clamp(1, 120));
                 let ui = Ui::new()?;
                 let window = ui.find_window(required(args, "window")?)?;
-                let outcome = ui.show(
-                    &window,
-                    target,
-                    args["id"].as_str(),
-                    say,
-                    timeout,
-                    &self.stop,
-                )?;
+                let outcome =
+                    ui.show(&window, target, control_id(args), say, timeout, &self.stop)?;
                 self.note(outcome);
                 Ok(outcome.as_str().into())
             }
@@ -185,7 +179,7 @@ impl Session {
                 let target = required(args, "target")?;
                 let ui = Ui::new()?;
                 let window = ui.find_window(required(args, "window")?)?;
-                let id = args["id"].as_str();
+                let id = control_id(args);
                 ui.act(&window, target, id, action, self.mode, &mut self.stop)
             }
             _ => bail!("unknown tool \"{name}\""),
@@ -429,6 +423,11 @@ fn describe_one(control: &Control, group: &str, id: Option<String>) -> Value {
     about
 }
 
+/// Agents often fill in an empty id when there is none.
+fn control_id(args: &Value) -> Option<&str> {
+    args["id"].as_str().filter(|id| !id.is_empty())
+}
+
 fn required<'a>(args: &'a Value, key: &str) -> Result<&'a str> {
     args[key]
         .as_str()
@@ -527,6 +526,13 @@ mod tests {
             "id": "4.2", "enabled": false
         });
         assert_eq!(describe_one(&save, "Files", Some("4.2".into())), full);
+    }
+
+    #[test]
+    fn an_empty_id_is_no_id() {
+        assert_eq!(control_id(&json!({ "id": "" })), None);
+        assert_eq!(control_id(&json!({})), None);
+        assert_eq!(control_id(&json!({ "id": "4.2" })), Some("4.2"));
     }
 
     #[test]
