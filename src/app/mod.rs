@@ -361,6 +361,7 @@ impl App {
             if talk.session.mode() != mode {
                 talk.session = Session::new(mode);
             }
+            talk.session.stop_when(stop.clone());
             let Talk {
                 conversation,
                 session,

@@ -3,7 +3,7 @@
 use std::sync::Once;
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -13,6 +13,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, w};
+
+use crate::act::Stop;
 
 const CLASS: PCWSTR = w!("AnyGuideOverlay");
 // Colours are 0x00BBGGRR.
@@ -30,8 +32,12 @@ pub struct Area {
 }
 
 impl Area {
-    fn contains(&self, p: POINT) -> bool {
-        p.x >= self.left && p.x < self.right && p.y >= self.top && p.y < self.bottom
+    pub fn contains(&self, x: i32, y: i32) -> bool {
+        x >= self.left && x < self.right && y >= self.top && y < self.bottom
+    }
+
+    pub fn centre(self) -> (i32, i32) {
+        ((self.left + self.right) / 2, (self.top + self.bottom) / 2)
     }
 
     fn grow(self, by: i32) -> Self {
@@ -53,12 +59,22 @@ impl Area {
     }
 
     /// The same area measured from another area's corner.
-    fn relative_to(self, origin: Self) -> Self {
+    pub fn relative_to(self, origin: Self) -> Self {
         Self {
             left: self.left - origin.left,
             top: self.top - origin.top,
             right: self.right - origin.left,
             bottom: self.bottom - origin.top,
+        }
+    }
+
+    /// The opposite: an area measured from another's corner, back on screen.
+    pub fn placed_in(self, origin: Self) -> Self {
+        Self {
+            left: self.left + origin.left,
+            top: self.top + origin.top,
+            right: self.right + origin.left,
+            bottom: self.bottom + origin.top,
         }
     }
 
@@ -84,55 +100,76 @@ impl Outcome {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Clicked => "clicked: the person clicked the highlighted control",
-            Self::Dismissed => "dismissed: the person pressed Esc",
+            Self::Dismissed => "dismissed: the person pressed Esc or Stop",
             Self::Gone => "gone: the control disappeared before a click was seen",
             Self::TimedOut => "timed out: the control was not clicked",
         }
     }
 }
 
-/// Glows until the control is clicked, Esc is pressed, it vanishes, or time is
-/// up. `locate` is asked repeatedly, so the glow follows a moving window.
+/// Glows around an area and follows it. See `watch` for when it ends.
 pub fn glow(
     text: &str,
     timeout: Duration,
+    stop: &Stop,
     mut locate: impl FnMut() -> Option<Area>,
 ) -> Result<Outcome> {
-    let Some(mut target) = locate() else {
+    let Some(target) = locate() else {
         return Ok(Outcome::Gone);
     };
     let overlay = Overlay::new()?;
     overlay.pulse(Duration::ZERO);
     overlay.draw(target, text);
+    Ok(watch(timeout, stop, locate, |elapsed, moved| {
+        overlay.pump();
+        overlay.pulse(elapsed);
+        if let Some(target) = moved {
+            overlay.draw(target, text);
+        }
+    }))
+}
 
+/// Waits until the area is clicked, Esc or Stop is pressed, it vanishes, or
+/// time is up. `locate` is asked repeatedly, so the glow follows a moving
+/// window, and `show` gets the new place when it changed.
+pub fn watch(
+    timeout: Duration,
+    stop: &Stop,
+    mut locate: impl FnMut() -> Option<Area>,
+    mut show: impl FnMut(Duration, Option<Area>),
+) -> Outcome {
+    let Some(mut target) = locate() else {
+        return Outcome::Gone;
+    };
+    // Forget an Esc from before the glow appeared.
+    was_pressed(VK_ESCAPE);
     let started = Instant::now();
     let mut located = Instant::now();
     let mut was_down = is_down(VK_LBUTTON);
     while started.elapsed() < timeout {
-        overlay.pump();
-        overlay.pulse(started.elapsed());
-
         let down = is_down(VK_LBUTTON);
-        if down && !was_down && cursor().is_some_and(|p| target.contains(p)) {
-            return Ok(Outcome::Clicked);
+        if down && !was_down && cursor().is_some_and(|p| target.contains(p.x, p.y)) {
+            return Outcome::Clicked;
         }
         was_down = down;
-        if is_down(VK_ESCAPE) {
-            return Ok(Outcome::Dismissed);
+        if esc_pressed() || stop.requested() {
+            return Outcome::Dismissed;
         }
+        let mut moved = None;
         if located.elapsed() > Duration::from_millis(150) {
             let Some(now) = locate() else {
-                return Ok(Outcome::Gone);
+                return Outcome::Gone;
             };
             if now != target {
                 target = now;
-                overlay.draw(target, text);
+                moved = Some(now);
             }
             located = Instant::now();
         }
+        show(started.elapsed(), moved);
         std::thread::sleep(Duration::from_millis(15));
     }
-    Ok(Outcome::TimedOut)
+    Outcome::TimedOut
 }
 
 struct Overlay(HWND);
@@ -166,7 +203,8 @@ impl Overlay {
                 None,
                 Some(instance),
                 None,
-            )?;
+            )
+            .context("the glow could not be shown")?;
             Ok(Self(hwnd))
         }
     }
@@ -333,6 +371,17 @@ extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM) -
 
 fn is_down(key: VIRTUAL_KEY) -> bool {
     unsafe { GetAsyncKeyState(key.0 as i32) < 0 }
+}
+
+/// Whether the person pressed Esc since the glow appeared or this was last asked.
+pub fn esc_pressed() -> bool {
+    is_down(VK_ESCAPE) || was_pressed(VK_ESCAPE)
+}
+
+/// Whether the key was tapped since the last time this was asked. Catches a
+/// quick tap that happened while a slow window was being located.
+fn was_pressed(key: VIRTUAL_KEY) -> bool {
+    unsafe { GetAsyncKeyState(key.0 as i32) & 1 != 0 }
 }
 
 fn cursor() -> Option<POINT> {

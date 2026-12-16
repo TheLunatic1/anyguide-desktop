@@ -2,7 +2,7 @@
 
 use std::ffi::c_void;
 
-use windows::Win32::Foundation::CloseHandle;
+use windows::Win32::Foundation::{CloseHandle, HWND, RECT};
 use windows::Win32::Globalization::GetUserDefaultLocaleName;
 use windows::Win32::Storage::FileSystem::{
     GetFileVersionInfoSizeW, GetFileVersionInfoW, VS_FIXEDFILEINFO, VerQueryValueW,
@@ -13,7 +13,12 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
+use windows::Win32::UI::WindowsAndMessaging::{
+    FindWindowExW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
+};
 use windows::core::{PCWSTR, PWSTR, w};
+
+use crate::overlay::Area;
 
 /// Without this, coordinates are wrong on scaled displays.
 pub fn enable_dpi_awareness() {
@@ -33,6 +38,52 @@ pub fn process_path(pid: u32) -> Option<String> {
         result.ok()?;
     }
     Some(String::from_utf16_lossy(&buffer[..length as usize]))
+}
+
+/// Store apps are drawn inside a frame that belongs to Windows. This finds the
+/// process of the app itself.
+pub fn store_app_process(frame: HWND) -> Option<u32> {
+    let inside = children(Some(frame)).next();
+    // A minimized app is taken out of its frame, but keeps the same title.
+    // With two such windows there is no telling which one it is.
+    let app = inside.or_else(|| {
+        let title = window_title(frame);
+        let mut same = children(None).filter(|w| window_title(*w) == title);
+        same.next().filter(|_| same.next().is_none())
+    })?;
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(app, Some(&mut pid)) };
+    (pid != 0).then_some(pid)
+}
+
+/// The Store app windows directly inside a window, or on the desktop.
+fn children(parent: Option<HWND>) -> impl Iterator<Item = HWND> {
+    let class = w!("Windows.UI.Core.CoreWindow");
+    let next = move |after| unsafe { FindWindowExW(parent, after, class, None).ok() };
+    std::iter::successors(next(None), move |last| next(Some(*last)))
+}
+
+/// Where a window is, or nothing if it is closed or minimized.
+pub fn window_area(window: HWND) -> Option<Area> {
+    let mut r = RECT::default();
+    unsafe {
+        if IsIconic(window).as_bool() {
+            return None;
+        }
+        GetWindowRect(window, &mut r).ok()?;
+    }
+    Some(Area {
+        left: r.left,
+        top: r.top,
+        right: r.right,
+        bottom: r.bottom,
+    })
+}
+
+pub fn window_title(window: HWND) -> String {
+    let mut buffer = [0u16; 512];
+    let length = unsafe { GetWindowTextW(window, &mut buffer) };
+    String::from_utf16_lossy(&buffer[..length.max(0) as usize])
 }
 
 pub fn file_version(path: &str) -> Option<String> {
