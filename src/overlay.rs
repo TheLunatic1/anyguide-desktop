@@ -3,7 +3,7 @@
 use std::sync::Once;
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -105,6 +105,8 @@ pub fn glow(
     overlay.pulse(Duration::ZERO);
     overlay.draw(target, text);
 
+    // Forget an Esc from before the glow appeared.
+    was_pressed(VK_ESCAPE);
     let started = Instant::now();
     let mut located = Instant::now();
     let mut was_down = is_down(VK_LBUTTON);
@@ -117,7 +119,7 @@ pub fn glow(
             return Ok(Outcome::Clicked);
         }
         was_down = down;
-        if is_down(VK_ESCAPE) {
+        if is_down(VK_ESCAPE) || was_pressed(VK_ESCAPE) {
             return Ok(Outcome::Dismissed);
         }
         if located.elapsed() > Duration::from_millis(150) {
@@ -166,7 +168,8 @@ impl Overlay {
                 None,
                 Some(instance),
                 None,
-            )?;
+            )
+            .context("the glow could not be shown")?;
             Ok(Self(hwnd))
         }
     }
@@ -333,6 +336,12 @@ extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM) -
 
 fn is_down(key: VIRTUAL_KEY) -> bool {
     unsafe { GetAsyncKeyState(key.0 as i32) < 0 }
+}
+
+/// Whether the key was tapped since the last time this was asked. Catches a
+/// quick tap that happened while a slow window was being located.
+fn was_pressed(key: VIRTUAL_KEY) -> bool {
+    unsafe { GetAsyncKeyState(key.0 as i32) & 1 != 0 }
 }
 
 fn cursor() -> Option<POINT> {

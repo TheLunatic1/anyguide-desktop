@@ -1,21 +1,22 @@
 //! Reads windows and their controls through Windows UI Automation.
 //! Changing anything in another app goes through the rules in `act`.
 
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
-use uiautomation::types::{Rect, TreeScope, UIProperty};
+use uiautomation::patterns::UIScrollPattern;
+use uiautomation::types::{Rect, ScrollAmount, TreeScope, UIProperty};
+use uiautomation::variants::Variant;
 use uiautomation::{UIAutomation, UIElement};
 use windows::Win32::Foundation::HWND;
-use windows::Win32::UI::WindowsAndMessaging::{
-    IsIconic, SW_RESTORE, SetForegroundWindow, ShowWindow,
-};
 
-use crate::act::{self, Action, Mode};
+use crate::act::{self, Action, Direction, Mode};
+use crate::input::{self, Keys, Mouse};
 use crate::overlay::{self, Area, Outcome};
-use crate::store::App;
+use crate::store::{self, App};
 use crate::{search, system};
 
 /// Controls a person can act on. Everything else is layout or content.
@@ -33,6 +34,20 @@ const USEFUL: &[&str] = &[
     "Spinner",
     "SplitButton",
     "TabItem",
+    "TreeItem",
+];
+
+/// Parts of a window that show someone's own content: pages, files, messages.
+const CONTENT: &[&str] = &[
+    "DataGrid",
+    "DataItem",
+    "Document",
+    "List",
+    "ListItem",
+    "StatusBar",
+    "TabItem",
+    "Table",
+    "Tree",
     "TreeItem",
 ];
 
@@ -56,6 +71,23 @@ pub struct Window {
 }
 
 impl Window {
+    /// Tells apart windows with the same title. Accepted wherever a window is
+    /// asked for.
+    pub fn id(&self) -> String {
+        self.handle()
+            .map_or(String::new(), |h| format!("#{:x}", h.0 as usize))
+    }
+
+    fn handle(&self) -> Result<HWND> {
+        let handle = self.element.get_native_window_handle();
+        Ok(handle.context("the window was closed")?.into())
+    }
+
+    /// Where the whole window is now.
+    fn area(&self) -> Option<Area> {
+        visible_area(&self.element.get_bounding_rectangle().ok()?)
+    }
+
     pub fn app(&self) -> App {
         App {
             exe: self.exe.clone(),
@@ -63,11 +95,15 @@ impl Window {
             language: system::user_language(),
         }
     }
+}
 
-    fn score(&self, query: &str) -> u32 {
-        let program = self.exe.trim_end_matches(".exe");
-        search::score(query, &self.title).max(search::score(query, program))
+/// How well a window answers a query, by its title or program name.
+fn score_window(query: &str, title: &str, exe: &str) -> u32 {
+    if query == title || query.eq_ignore_ascii_case(exe) {
+        return 100;
     }
+    let program = exe.trim_end_matches(".exe");
+    search::score(query, title).max(search::score(query, program))
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -101,6 +137,13 @@ impl Control {
 
 pub struct Found {
     pub control: Control,
+    /// The nearest named thing around it, to tell apart controls that share a
+    /// name. Empty if only the window itself has a name.
+    pub group: String,
+    /// Inside a page, list or other part that shows someone's own content.
+    in_content: bool,
+    /// Its place among the controls of the window.
+    place: usize,
     element: UIElement,
 }
 
@@ -116,9 +159,20 @@ impl Found {
     /// Identifies this control for as long as it stays on screen.
     pub fn id(&self) -> String {
         let parts = self.element.get_runtime_id().unwrap_or_default();
+        if parts.is_empty() {
+            return spare_id(self.place, &self.control);
+        }
         let parts: Vec<String> = parts.iter().map(i32::to_string).collect();
         parts.join(".")
     }
+}
+
+/// For controls that Windows gives no id, such as rows in older lists. It stops
+/// matching when anything moves, rather than pointing at another control.
+fn spare_id(place: usize, control: &Control) -> String {
+    let mut hash = DefaultHasher::new();
+    (&control.kind, &control.name, &control.automation_id).hash(&mut hash);
+    format!("{place}-{:x}", hash.finish())
 }
 
 pub struct Ui {
@@ -135,18 +189,57 @@ impl Ui {
     pub fn windows(&self) -> Result<Vec<Window>> {
         let root = self.automation.get_root_element()?;
         let any = self.automation.create_true_condition()?;
-        let all = root.find_all(TreeScope::Children, &any)?;
+        let all = root
+            .find_all(TreeScope::Children, &any)
+            .context("the open windows could not be listed")?;
         Ok(all.into_iter().filter_map(describe_window).collect())
     }
 
-    /// Finds a window by part of its title or by its program name.
+    /// Finds a window by its id, part of its title, or its program name.
     pub fn find_window(&self, query: &str) -> Result<Window> {
-        let windows = self.windows()?;
-        let best = windows.iter().map(|w| w.score(query)).max().unwrap_or(0);
-        windows
-            .into_iter()
-            .find(|w| best >= search::CONFIDENT && w.score(query) == best)
-            .with_context(|| format!("no open window matches \"{query}\""))
+        let mut windows = self.windows()?;
+        if query.starts_with('#')
+            && let Some(index) = windows.iter().position(|w| w.id() == query)
+        {
+            return Ok(windows.remove(index));
+        }
+        let score = |w: &Window| score_window(query, &w.title, &w.exe);
+        let best = windows.iter().map(score).max().unwrap_or(0);
+        if best < search::CONFIDENT {
+            bail!("no open window matches \"{query}\"");
+        }
+        windows.retain(|w| score(w) == best);
+        // Using the wrong one is worse than asking.
+        if windows.len() > 1 {
+            let list: Vec<String> = windows
+                .iter()
+                .map(|w| format!("\"{}\" ({}, id {})", w.title, w.exe, w.id()))
+                .collect();
+            let list = list.join(", ");
+            bail!("several windows match \"{query}\", use the id of one: {list}");
+        }
+        Ok(windows.remove(0))
+    }
+
+    /// Waits until a control matching the name appears and returns the matches.
+    /// The window may not be open yet either.
+    pub fn wait_for(&self, window: &str, target: &str, timeout: Duration) -> Result<Vec<Found>> {
+        let mut problem = None;
+        let found = wait_until(timeout, || {
+            let look = || {
+                let mut found = rank(self.scan(&self.find_window(window)?)?, target);
+                found.retain(|f| f.control.score(target) >= search::CONFIDENT);
+                if found.is_empty() {
+                    bail!("nothing in that window matches \"{target}\"");
+                }
+                Ok(found)
+            };
+            look().map_err(|e| problem = Some(e)).ok()
+        });
+        found.with_context(|| match problem {
+            Some(e) => format!("timed out: {e}"),
+            None => "timed out".into(),
+        })
     }
 
     /// Every visible, usable control in the window.
@@ -156,12 +249,26 @@ impl Ui {
         for property in PROPERTIES {
             cache.add_property(*property)?;
         }
-        let controls = self.automation.get_control_view_condition()?;
-        let all = window
-            .element
-            .find_all_build_cache(TreeScope::Descendants, &controls, &cache)
-            .context("the window did not answer")?;
-        Ok(all.into_iter().filter_map(describe_control).collect())
+        cache.set_tree_scope(TreeScope::Subtree)?;
+        cache.set_tree_filter(self.automation.get_control_view_condition()?)?;
+        let root = window.element.build_updated_cache(&cache);
+        let root = root.context("the window did not answer")?;
+
+        let mut found = Vec::new();
+        let mut waiting: Vec<_> = children(&root).map(|c| (c, String::new(), false)).collect();
+        while let Some((element, group, in_content)) = waiting.pop() {
+            let name = element.get_cached_name().unwrap_or_default();
+            let inner_group = if name.trim().is_empty() || name == window.title {
+                group.clone()
+            } else {
+                name
+            };
+            let inner_content = in_content || CONTENT.contains(&cached_kind(&element).as_str());
+            waiting.extend(children(&element).map(|c| (c, inner_group.clone(), inner_content)));
+            let place = found.len();
+            found.extend(describe_control(element, group, in_content, place));
+        }
+        Ok(found)
     }
 
     /// Glows around one control and waits for the person to click it.
@@ -174,7 +281,8 @@ impl Ui {
         timeout: Duration,
     ) -> Result<Outcome> {
         let found = self.pick(window, target, id)?;
-        bring_to_front(&window.element);
+        // Best effort. The glow is still right if the window stays behind.
+        input::bring_to_front(input::active_part(window.handle()?));
         overlay::glow(say, timeout, || found.area())
     }
 
@@ -189,44 +297,135 @@ impl Ui {
         mode: Mode,
         stopped: &mut bool,
     ) -> Result<String> {
-        if mode == Mode::Teach {
-            bail!("AnyGuide is in teach mode: use show_step and let the person click");
-        }
+        act::check_mode(mode)?;
         let found = self.pick(window, target, id)?;
         let label = found.control.label();
-        if *stopped || act::needs_approval(mode, &found.control, action) {
-            if !act::approve(&window.title, &found.control, action) {
-                bail!("the person did not allow this; ask them what they want instead");
-            }
-            *stopped = false;
-        }
+        let way = act::way_to_press(&found.element, &found.control);
+        let needs_approval = act::needs_approval(mode, &found.control, action, way);
+        act::permit(stopped, needs_approval, || {
+            act::approve(&window.title, &found.control, action)
+        })?;
         // The window may have changed while the question was open.
         if found.element.get_name().unwrap_or_default() != found.control.name {
             bail!("the control changed before it could be used; read the window again");
         }
-        bring_to_front(&window.element);
-        let notice = format!("AnyGuide will use \"{label}\". Press Esc to stop.");
-        match overlay::glow(&notice, act::WARNING_TIME, || found.area())? {
-            Outcome::TimedOut => act::perform(&found.element, action)?,
-            Outcome::Clicked => return Ok(format!("the person clicked \"{label}\" themselves")),
-            Outcome::Gone => bail!("the control disappeared; read the window again"),
-            Outcome::Dismissed => {
-                *stopped = true;
-                bail!("the person pressed Esc to stop; do not continue without asking them");
-            }
+        let handle = input::active_part(window.handle()?);
+        input::bring_to_front(handle);
+        if !announce(&action.describe(label), stopped, || found.area())? {
+            return Ok(format!("the person clicked \"{label}\" themselves"));
         }
+        if let Action::Scroll(direction, pages) = action {
+            let area = self.scrollable_around(&found.element, direction);
+            return scroll(handle, area, &found.element, direction, pages);
+        }
+        act::perform(handle, &found.element, action, way)?;
         Ok(format!(
             "done: used \"{label}\". Read the window again to check the result"
         ))
     }
 
+    /// Scrolls the largest scrollable part of a window.
+    pub fn scroll_window(
+        &self,
+        window: &Window,
+        direction: Direction,
+        pages: u32,
+        mode: Mode,
+        stopped: &mut bool,
+    ) -> Result<String> {
+        act::check_mode(mode)?;
+        let what = Action::Scroll(direction, pages).describe(&window.title);
+        act::permit(stopped, mode != Mode::Do, || {
+            act::ask(&format!("AnyGuide wants to {what}"))
+        })?;
+        let handle = input::active_part(window.handle()?);
+        input::bring_to_front(handle);
+        if !announce(&what, stopped, || window.area())? {
+            bail!("the person is using that window, so nothing was scrolled; read it again");
+        }
+        let area = self.largest_scrollable(window, direction);
+        scroll(handle, area, &window.element, direction, pages)
+    }
+
+    /// Presses a key or shortcut in a window, which must be in front.
+    pub fn press_keys(
+        &self,
+        window: &Window,
+        keys: &Keys,
+        mode: Mode,
+        stopped: &mut bool,
+    ) -> Result<String> {
+        act::check_mode(mode)?;
+        // Decided before asking, so that a dialog that pops up afterwards does
+        // not get keys that were allowed for something else.
+        let handle = input::active_part(window.handle()?);
+        let what = format!(
+            "press the keys {keys} in \"{}\"",
+            system::window_title(handle)
+        );
+        let needs_approval = mode != Mode::Do || !keys.harmless_in(&window.exe);
+        act::permit(stopped, needs_approval, || {
+            act::ask(&format!("AnyGuide wants to {what}"))
+        })?;
+        if !input::bring_to_front(handle) {
+            bail!("that window could not be brought to the front; ask the person to click on it");
+        }
+        if !announce(&what, stopped, || window.area())? {
+            bail!("the person is using that window, so no keys were sent; read it again");
+        }
+        if !keys.safe_in_password_field() && self.in_password_field() {
+            bail!("the cursor may be in a password field; ask the person to press {keys}");
+        }
+        input::press_keys(handle, keys)?;
+        Ok(format!(
+            "done: pressed {keys}. Read the window again to check the result"
+        ))
+    }
+
+    /// Also true when the app does not say.
+    fn in_password_field(&self) -> bool {
+        let focused = self.automation.get_focused_element();
+        focused.and_then(|e| e.is_password()).unwrap_or(true)
+    }
+
+    /// The control itself, or the nearest list or page around it.
+    fn scrollable_around(&self, element: &UIElement, way: Direction) -> Option<UIScrollPattern> {
+        let walker = self.automation.get_control_view_walker().ok()?;
+        let around = std::iter::successors(Some(element.clone()), |e| walker.get_parent(e).ok());
+        around.take(20).find_map(|e| scrollable(&e, way))
+    }
+
+    fn largest_scrollable(&self, window: &Window, way: Direction) -> Option<UIScrollPattern> {
+        let property = UIProperty::IsScrollPatternAvailable;
+        let can_scroll = self
+            .automation
+            .create_property_condition(property, Variant::from(true), None)
+            .ok()?;
+        let all = window
+            .element
+            .find_all(TreeScope::Subtree, &can_scroll)
+            .ok()?;
+        all.iter()
+            .filter(|e| !e.is_offscreen().unwrap_or(true))
+            .filter_map(|e| {
+                let a = visible_area(&e.get_bounding_rectangle().ok()?)?;
+                let size = i64::from(a.right - a.left) * i64::from(a.bottom - a.top);
+                Some((size, scrollable(e, way)?))
+            })
+            .max_by_key(|(size, _)| *size)
+            .map(|(_, pattern)| pattern)
+    }
+
     fn pick(&self, window: &Window, target: &str, id: Option<&str>) -> Result<Found> {
         let mut found = self.scan(window)?;
         if let Some(id) = id {
-            return found
-                .into_iter()
-                .find(|f| f.id() == id)
-                .context("that control is no longer on screen; read the window again");
+            found.retain(|f| f.id() == id);
+            // Lists reuse ids for other rows when they scroll.
+            found.retain(|f| f.control.score(target) >= search::CONFIDENT);
+            if found.len() != 1 {
+                bail!("\"{target}\" with that id is no longer on screen; read the window again");
+            }
+            return Ok(found.remove(0));
         }
         let scores = found.iter().map(|f| f.control.score(target));
         let best = scores.max().unwrap_or(0);
@@ -239,18 +438,120 @@ impl Ui {
             let list: Vec<String> = found
                 .iter()
                 .map(|f| {
-                    format!(
-                        "{} \"{}\" (id {})",
-                        f.control.kind,
-                        f.control.label(),
-                        f.id()
-                    )
+                    let (kind, label) = (&f.control.kind, f.control.label());
+                    let place = match f.group.as_str() {
+                        "" => String::new(),
+                        group => format!(" in \"{group}\""),
+                    };
+                    format!("{kind} \"{label}\"{place} (id {})", f.id())
                 })
                 .collect();
             bail!("several controls match \"{target}\": {}", list.join(", "));
         }
         Ok(found.remove(0))
     }
+}
+
+/// The controls that belong to the app rather than to the person using it.
+pub fn for_map(window: &Window, found: &[Found]) -> Vec<Control> {
+    found
+        .iter()
+        .filter(|f| !f.in_content && !store::shares_title(&f.control, &window.title))
+        .map(|f| f.control.clone())
+        .collect()
+}
+
+/// Asks again and again until there is an answer or time is up.
+fn wait_until<T>(timeout: Duration, mut check: impl FnMut() -> Option<T>) -> Option<T> {
+    let started = Instant::now();
+    loop {
+        let asked = Instant::now();
+        if let Some(answer) = check() {
+            return Some(answer);
+        }
+        // Rest at least as long as the check took, to go easy on slow apps.
+        let rest = asked.elapsed().max(Duration::from_millis(200));
+        if started.elapsed() + rest >= timeout {
+            return None;
+        }
+        std::thread::sleep(rest);
+    }
+}
+
+/// Shows what is about to happen. Returns false if the person clicked there
+/// themselves, and fails if they pressed Esc.
+fn announce(what: &str, stopped: &mut bool, locate: impl FnMut() -> Option<Area>) -> Result<bool> {
+    let notice = format!("AnyGuide will {what}. Press Esc to stop.");
+    match overlay::glow(&notice, act::WARNING_TIME, locate)? {
+        Outcome::TimedOut => Ok(true),
+        Outcome::Clicked => Ok(false),
+        Outcome::Gone => bail!("it disappeared from the screen; read the window again"),
+        Outcome::Dismissed => {
+            *stopped = true;
+            bail!("the person pressed Esc to stop; do not continue without asking them");
+        }
+    }
+}
+
+fn scrollable(element: &UIElement, direction: Direction) -> Option<UIScrollPattern> {
+    let pattern = element.get_pattern::<UIScrollPattern>().ok()?;
+    let moves = match direction {
+        Direction::Up | Direction::Down => pattern.is_vertically_scrollable(),
+        Direction::Left | Direction::Right => pattern.is_horizontally_scrollable(),
+    };
+    moves.unwrap_or(false).then_some(pattern)
+}
+
+/// Asks the app to scroll. The real wheel over `element` is only for apps that
+/// do not offer that.
+fn scroll(
+    window: HWND,
+    area: Option<UIScrollPattern>,
+    element: &UIElement,
+    direction: Direction,
+    pages: u32,
+) -> Result<String> {
+    let way = direction.as_str();
+    let Some(area) = area else {
+        let kind = element.get_control_type().map(|k| format!("{k:?}"));
+        if kind.is_ok_and(|k| ["ComboBox", "Slider", "Spinner"].contains(&k.as_str())) {
+            bail!("the wheel would change the value of that control; scroll something else");
+        }
+        // About a page in most apps.
+        let notches = pages as i32 * 5;
+        let wheel = match direction {
+            Direction::Up => Mouse::Wheel(-notches),
+            Direction::Down => Mouse::Wheel(notches),
+            Direction::Left => Mouse::SideWheel(-notches),
+            Direction::Right => Mouse::SideWheel(notches),
+        };
+        act::mouse(window, element, wheel)?;
+        return Ok(format!(
+            "turned the mouse wheel {way}. Read the window again to check the result"
+        ));
+    };
+    let vertical = matches!(direction, Direction::Up | Direction::Down);
+    let percent = if vertical {
+        area.get_vertical_scroll_percent()
+    } else {
+        area.get_horizontal_scroll_percent()
+    };
+    let (amount, end) = match direction {
+        Direction::Up | Direction::Left => (ScrollAmount::LargeDecrement, 0.0),
+        Direction::Down | Direction::Right => (ScrollAmount::LargeIncrement, 100.0),
+    };
+    if percent.is_ok_and(|p| (p - end).abs() < 0.1) {
+        return Ok(format!("cannot scroll {way}: already at the end"));
+    }
+    for _ in 0..pages {
+        let done = if vertical {
+            area.scroll(ScrollAmount::NoAmount, amount)
+        } else {
+            area.scroll(amount, ScrollAmount::NoAmount)
+        };
+        done.context("it could not be scrolled")?;
+    }
+    Ok(format!("scrolled {way}. Read the window again"))
 }
 
 /// Orders controls by how well they match and drops the ones that do not.
@@ -271,10 +572,15 @@ fn describe_window(element: UIElement) -> Option<Window> {
     if pid == std::process::id() {
         return None;
     }
-    let path = system::process_path(pid).unwrap_or_default();
-    let exe = Path::new(&path)
-        .file_name()
-        .map_or("unknown".into(), |n| n.to_string_lossy().to_lowercase());
+    let mut path = system::process_path(pid).unwrap_or_default();
+    if program_name(&path) == store::STORE_APP_FRAME
+        && let Ok(frame) = element.get_native_window_handle()
+        && let Some(app) = system::store_app_process(frame.into())
+        && let Some(app_path) = system::process_path(app)
+    {
+        path = app_path;
+    }
+    let exe = program_name(&path);
     if exe == "anyguide.exe" {
         return None;
     }
@@ -286,8 +592,29 @@ fn describe_window(element: UIElement) -> Option<Window> {
     })
 }
 
-fn describe_control(element: UIElement) -> Option<Found> {
-    let kind = format!("{:?}", element.get_cached_control_type().ok()?);
+fn program_name(path: &str) -> String {
+    let name = Path::new(path).file_name();
+    name.map_or("unknown".into(), |n| n.to_string_lossy().to_lowercase())
+}
+
+/// Last one first, for a list that is worked through from the end.
+fn children(parent: &UIElement) -> impl Iterator<Item = UIElement> + use<> {
+    let children = parent.get_cached_children().unwrap_or_default();
+    children.into_iter().rev()
+}
+
+fn cached_kind(element: &UIElement) -> String {
+    let kind = element.get_cached_control_type();
+    kind.map_or(String::new(), |k| format!("{k:?}"))
+}
+
+fn describe_control(
+    element: UIElement,
+    group: String,
+    in_content: bool,
+    place: usize,
+) -> Option<Found> {
+    let kind = cached_kind(&element);
     if !USEFUL.contains(&kind.as_str()) || element.is_cached_offscreen().unwrap_or(false) {
         return None;
     }
@@ -306,7 +633,13 @@ fn describe_control(element: UIElement) -> Option<Found> {
         help: element.get_cached_help_text().unwrap_or_default(),
         enabled: element.is_cached_enabled().unwrap_or(true),
     };
-    (!control.label().is_empty()).then_some(Found { control, element })
+    (!control.label().is_empty()).then_some(Found {
+        control,
+        group,
+        in_content,
+        place,
+        element,
+    })
 }
 
 fn visible_area(r: &Rect) -> Option<Area> {
@@ -319,16 +652,45 @@ fn visible_area(r: &Rect) -> Option<Area> {
     (area.right > area.left && area.bottom > area.top).then_some(area)
 }
 
-/// Best effort: Windows may refuse to change the foreground window.
-fn bring_to_front(window: &UIElement) {
-    let Ok(handle) = window.get_native_window_handle() else {
-        return;
-    };
-    let hwnd: HWND = handle.into();
-    unsafe {
-        if IsIconic(hwnd).as_bool() {
-            let _ = ShowWindow(hwnd, SW_RESTORE);
-        }
-        let _ = SetForegroundWindow(hwnd);
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn waiting_ends_with_an_answer_or_in_time() {
+        let mut tries = 0;
+        let answer = wait_until(Duration::from_secs(5), || {
+            tries += 1;
+            (tries == 2).then_some("here")
+        });
+        assert_eq!(answer, Some("here"));
+
+        let started = Instant::now();
+        assert!(wait_until(Duration::from_millis(250), || None::<()>).is_none());
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn a_spare_id_belongs_to_one_control() {
+        let row = |name: &str| Control {
+            kind: "ListItem".into(),
+            name: name.into(),
+            automation_id: String::new(),
+            shortcut: String::new(),
+            help: String::new(),
+            enabled: true,
+        };
+        assert_eq!(spare_id(3, &row("a")), spare_id(3, &row("a")));
+        assert_ne!(spare_id(3, &row("a")), spare_id(4, &row("a")));
+        assert_ne!(spare_id(3, &row("a")), spare_id(3, &row("b")));
+    }
+
+    #[test]
+    fn what_list_windows_returns_finds_the_window() {
+        let exe = "applicationframehost.exe";
+        assert_eq!(score_window(exe, "Calculator", exe), 100);
+        assert_eq!(score_window("...", "...", exe), 100);
+        assert_eq!(score_window("calculator", "Calculator", exe), 100);
+        assert!(score_window("notepad.exe", "Calculator", exe) < search::CONFIDENT);
     }
 }

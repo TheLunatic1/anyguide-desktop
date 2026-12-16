@@ -2,6 +2,7 @@
 
 mod act;
 mod brain;
+mod input;
 mod launch;
 mod mcp;
 mod overlay;
@@ -138,8 +139,8 @@ fn scan(window: &str, json: bool) -> Result<()> {
     let started = Instant::now();
     let found = ui.scan(&window)?;
     let elapsed = started.elapsed().as_millis();
+    let saved = store::Store::open()?.save(&window.app(), &ui::for_map(&window, &found))?;
     let controls: Vec<_> = found.into_iter().map(|f| f.control).collect();
-    let saved = store::Store::open()?.save(&window.app(), &controls)?;
     if json {
         println!("{}", serde_json::to_string_pretty(&controls)?);
     } else {
