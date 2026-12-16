@@ -1,0 +1,60 @@
+# cargo-deny rules, run by .github/workflows/ci.yml. To run them yourself:
+#
+#   cargo deny check
+#
+# When a check fails, fix the dependency if you can. Add an exception only with
+# a comment saying why it is acceptable.
+
+[graph]
+# AnyGuide is a Windows app. Crates used only on other systems are not checked.
+targets = ["x86_64-pc-windows-msvc"]
+
+[advisories]
+# Known vulnerabilities fail for every crate. "Unmaintained" fails only for
+# crates AnyGuide uses directly.
+unmaintained = "workspace"
+yanked = "warn"
+ignore = []
+
+[licenses]
+# These may be combined with Apache-2.0 and shipped in a program. Any other
+# licence fails until it is reviewed and added here on purpose.
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "BSL-1.0",
+    "Unlicense",
+    "CC0-1.0",
+    # Unicode data tables (unicode-ident).
+    "Unicode-3.0",
+    # Mozilla's CA certificate list, as data (webpki-roots).
+    "CDLA-Permissive-2.0",
+]
+unused-allowed-license = "allow"
+confidence-threshold = 0.8
+
+[bans]
+multiple-versions = "warn"
+# A plain `cargo build` must not need OpenSSL, CMake or NASM.
+deny = [
+    { crate = "openssl", reason = "use rustls + ring" },
+    { crate = "openssl-sys", reason = "use rustls + ring" },
+    { crate = "openssl-src", reason = "use rustls + ring" },
+    { crate = "aws-lc-rs", reason = "needs CMake or NASM; use ring" },
+    { crate = "aws-lc-sys", reason = "needs CMake or NASM; use ring" },
+    { crate = "aws-lc-fips-sys", reason = "needs CMake or NASM; use ring" },
+    { crate = "cmake", reason = "no CMake in the build" },
+    { crate = "nasm-rs", reason = "no NASM in the build" },
+]
+
+[sources]
+# Every dependency comes from crates.io.
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []
