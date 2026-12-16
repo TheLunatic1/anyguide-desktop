@@ -1,0 +1,2 @@
+# Text files use LF everywhere, also in a Windows checkout.
+* text=auto eol=lf
