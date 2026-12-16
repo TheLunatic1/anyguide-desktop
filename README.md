@@ -4,72 +4,126 @@
 
 <!-- TODO: demo GIF goes here. Show a glow around a button, the person clicking it, and the next step. -->
 
-You choose how much it may do:
+Say what you want to do, in your own words. Then choose how much AnyGuide may do:
 
-| | Mode | What happens |
-|---|---|---|
-| **Show me how** | `teach` | A glowing ring shows you where to click. You do every click yourself. |
-| **Help me, ask each time** | `help` | AnyGuide clicks and types for you, but asks before every action. |
-| **Do it for me** | `do` | AnyGuide works alone, and asks before anything it does not know to be harmless. |
+| | What happens |
+|---|---|
+| **Show me how** | A glowing ring shows you where to click. You do every click yourself. |
+| **Help me, ask each time** | AnyGuide clicks and types for you, but asks before every action. |
+| **Do it for me** | AnyGuide works alone, and asks before anything it does not know to be harmless. |
 
-`teach` is what you get if you choose nothing.
+AnyGuide starts with "Show me how".
 
-AnyGuide is free and open source. It is young: today you use it from the command line, or through an AI agent that speaks MCP. There is no ready-made download yet, so you need to [build it](#build-it-yourself).
+It is free and open source. It can work with a free AI that runs on your own PC.
+
+> **This is an early version.** So far, the built-in AI has been tested only with simulated models, not with real ones. Expect mistakes, and use "Show me how" or "Help me" for anything important. There is no installer yet, so you need to [build it yourself](#build-it-yourself).
 
 Made by [TheLunatic1 (Salman Toha)](https://github.com/TheLunatic1).
 
+## How to start
+
+1. **Open AnyGuide.** Double-click `anyguide.exe`.
+2. **Choose an AI.**
+   - **A free AI on this PC.** Install [Ollama](https://ollama.com), then run `ollama pull qwen3` in a terminal to download a model. You need no account. A PC with little memory may be slow.
+   - **Anthropic.** Paste a key from your Anthropic account. Using it costs money.
+3. **Say what you want to do.** For example: "make the text bigger".
+4. **Choose a mode** and press **Start**.
+
+The window makes room for a small strip that shows each step. When AnyGuide is done or has a question, you can reply there.
+
+**To stop:** press **Stop** on the strip, or **Ctrl+Shift+F1**. If something is glowing, **Esc** also works.
+
+**Ctrl+Shift+F1** also opens and hides the AnyGuide window at any time. If another app already uses these keys, AnyGuide picks other ones and shows them at the bottom of its window. When you close the window, AnyGuide stays next to the clock. Right-click its icon there to quit.
+
 ## What it can do
 
-- See which windows are open.
-- Open an app from your Start menu.
-- Read the buttons, menus, fields, tabs and lists in a window. It uses Windows UI Automation, the same system that screen readers use. It does not take screenshots.
-- Put a glow and a short message around one control, and notice when you click it.
-- Press a control or type into a field, if you allow it.
-- Remember which controls each app has, in a small map on your PC.
-
-It matches names in any language, because it reads the names your apps really show.
+- See which windows are open, and open an app from your Start menu.
+- Read the buttons, menus, fields, tabs and lists in a window. It uses Windows UI Automation, the same system that screen readers use.
+- Read the text in apps that draw their own buttons. It takes a picture of that one window and uses the text recognition built into Windows.
+- Put a glow and a short message around one thing, and notice when you click it.
+- If you allow it: click, right-click, double-click, type, press keys and scroll.
 
 ## Safety rules
 
-These rules are in the program itself ([`src/act.rs`](src/act.rs)). An AI that uses AnyGuide cannot switch them off.
+These rules are in the program itself, mostly in [`src/act.rs`](src/act.rs). An AI cannot switch them off.
 
-- **Teach mode never clicks or types.** It can still open apps, and bring a window to the front to show you something.
-- **You see it first.** Before each click or typing, the control glows for about one second with the message "Press Esc to stop".
-- **Esc stops it.** After that, AnyGuide asks you before its next click or typing, even in `do` mode.
-- **You approve, not the AI.** The question is a normal Windows dialog. "No" is already selected, so pressing Enter means no. AnyGuide never offers its own windows to an AI.
+- **"Show me how" never clicks or types.** It can bring a window to the front, and it can open an app if you say yes.
+- **You see it first.** Before each click, key press, typing or scrolling, AnyGuide shows for about one second what it will do.
+- **Stop means stop.** After Stop or Esc, AnyGuide asks you before its next action in that task, even in "Do it for me".
+- **You approve, not the AI.** The question is a normal Windows dialog. "No" is already selected, so pressing Enter means no. AnyGuide never lets an AI see or press its own windows.
 - **No passwords.** It refuses to type into password fields.
 
-In `do` mode, these happen without a question:
+In "Do it for me", AnyGuide does these **without asking**:
 
-- choosing a tab, a list item or a tree item;
-- pressing a button or menu item with a simple name such as "Back", "Next", "File", "New" or "Search". The full list is in [`src/act.rs`](src/act.rs), in English only. Everything else, in any language, needs your approval;
-- typing text without a line break.
+- open an app from the Start menu;
+- open a menu or a drop-down list;
+- select a tab, a list item or a tree item, if this does not open it;
+- right-click a tab, a list item or a tree item;
+- press "Minimize", "Maximize", "Zoom in" or "Zoom out";
+- scroll;
+- type into an **empty** field, if the text has no line break or tab;
+- press keys that normally only move around, copy or search: Tab, the arrow keys, Home, End, Page Up, Page Down, Ctrl+A, Ctrl+C, Ctrl+F and a few more. In a terminal it asks for these too.
 
-This is a careful guess, not a guarantee. In some apps, choosing a list item also opens it, and typing can have an effect right away. If you want to decide every time, use `help`.
+It asks before everything else, for example other buttons, check boxes, links, double-clicks, Enter, replacing text that is already in a field, and clicking text it read from a picture.
 
-Opening an app never asks, in any mode. Only apps in your Start menu can be opened.
+This is careful, but it is not a guarantee. In some apps, typing has an effect right away, and an arrow key can change a setting. If you want to decide every time, use "Help me, ask each time".
 
 ## Privacy
 
-**What stays on your PC.** AnyGuide has no account, no tracking, and no code that connects to the internet in this version. Its maps are stored here:
+AnyGuide has no account and no tracking. It connects only to the AI you choose.
 
-```text
-%LOCALAPPDATA%\AnyGuide\maps.db
-```
+**What the AI gets.** While AnyGuide works, it can read the windows you have open: their titles, the names of buttons, files, messages and tabs, and sometimes all the text in a picture of a window. The picture itself is never sent or saved. The text, your request and the conversation go to your AI:
 
-A map holds the program name, its version, your Windows language, and the names, help texts and shortcuts of its controls. AnyGuide does not save list items, tree items, table items, tabs, links or text fields, because their names are often your own files and messages. A button or menu item can still have something personal in its name, for example a person or a recent file. That name is saved.
+- **A model on this PC:** the text stays on your PC. But Ollama also offers models that run online. Their names end in "cloud". If you choose one of those, the text leaves your PC.
+- **Anthropic:** the text goes to Anthropic, under its privacy rules.
+- **Another server address you typed:** the text goes to that server.
 
-To see which apps have a map, run `anyguide maps`. To delete all maps, close AnyGuide and run this in PowerShell:
+Close windows with private things before you start, if you do not want the AI to see them.
+
+**What is saved on your PC:**
+
+| What | Where |
+|---|---|
+| Settings: which AI, model and server address | `%LOCALAPPDATA%\AnyGuide\config.json` |
+| Maps: which controls each app has | `%LOCALAPPDATA%\AnyGuide\maps.db` |
+| That you have seen the welcome screen | `%LOCALAPPDATA%\AnyGuide\welcomed` |
+| API keys | Windows Credential Manager, not in a file |
+
+**Conversations are not saved.** They are in memory only, and are gone when you press "New task" or quit.
+
+**Maps** are meant to hold only what is the same for everyone who uses an app: the program name and version, your Windows language, and the names, help texts and shortcuts of buttons and menus. AnyGuide leaves out:
+
+- list items, tree items, table rows, tabs, links and text fields;
+- everything inside a page, a list or a document;
+- names with numbers, file names, quotes, `@`, your Windows user name, or part of the window's title;
+- controls that have no internal id, because these are often made from your content;
+- text read from a picture;
+- Windows itself, such as File Explorer, the taskbar and the Start menu.
+
+No filter is perfect, so a personal word could still get through. The list of programs also shows which apps you used AnyGuide with. To see it, run `anyguide maps`.
+
+**To delete everything:** remove your key in AnyGuide's settings, quit AnyGuide, and run this in PowerShell:
 
 ```powershell
 Remove-Item "$env:LOCALAPPDATA\AnyGuide" -Recurse
 ```
 
-**What can leave your PC.** If you connect an AI agent, it can ask for the titles of your open windows and the names of the controls in them. That includes names of files, messages and tabs on the screen. If the agent uses a cloud AI provider, this text goes to that provider, under its privacy rules. If the agent uses a model on your own PC, it can stay there. AnyGuide does not give agents the text inside a field, unless the app uses that text as the field's name.
+## Limits today
+
+- **No installer or ready-made download yet.**
+- **Windows only.** It is developed on Windows 11. An Android version is planned, but does not exist yet.
+- **Admin prompts are off-limits.** Windows hides them from other apps on purpose, so you must answer them yourself. Apps that run as administrator can also be out of reach.
+- **Apps that draw their own buttons:**
+  - Windows text recognition does not support every language. Bangla is one that is missing. AnyGuide then tries another language, usually English.
+  - Icons without text cannot be found.
+  - The text can be read wrongly, and AnyGuide cannot type into these apps' fields.
+- **The AnyGuide window does not work with screen readers yet.** You can use it with the keyboard.
+- It sees only what is on the screen now. A button in a closed menu appears after the menu is opened.
+- It notices clicks with the main mouse button. If you use the keyboard for a step, it keeps waiting until the time is up.
 
 ## Build it yourself
 
-You need Windows and [Rust](https://rustup.rs) (the current stable version). The Rust installer will also ask you to install the Visual Studio C++ Build Tools.
+You need Windows and the current stable [Rust](https://rustup.rs). The Rust installer will also ask you to install the Visual Studio C++ Build Tools.
 
 ```powershell
 git clone https://github.com/TheLunatic1/anyguide-desktop.git
@@ -77,11 +131,11 @@ cd anyguide-desktop
 cargo build --release --locked
 ```
 
-The program is then `target\release\anyguide.exe`. You can copy it to any folder. The examples below assume that this folder is in your `PATH`. If it is not, write the full path instead of `anyguide`.
+The program is then `target\release\anyguide.exe`. You can copy it to any folder.
 
-## Use it from the command line
+## For developers: the command line
 
-Try it with Calculator:
+Without a command, `anyguide` opens the window. With a command, it works in the terminal. The examples assume that its folder is in your `PATH`.
 
 ```powershell
 anyguide open calculator
@@ -94,19 +148,19 @@ anyguide show calculator Five --say "Press 5"
 | `anyguide windows` | Lists the open windows |
 | `anyguide open <app>` | Opens an app from the Start menu |
 | `anyguide scan <window>` | Lists the controls in a window and saves them to its map. Add `--json` for JSON. |
+| `anyguide read-text <window>` | Reads the text in a picture of a window. `--language en-US` sets the language. |
 | `anyguide show <window> <target>` | Glows around a control until you click it or press Esc. `--say` sets the message. `--timeout` sets the seconds to wait (30 if you do not set it). |
 | `anyguide press <window> <target>` | Presses a control. Always asks first. |
 | `anyguide type <window> <target> <text>` | Replaces the text in a field. Always asks first. |
+| `anyguide ask <goal>` | Works on a request with the AI from your settings. `--mode` can be `teach`, `help` or `do`. |
 | `anyguide maps` | Lists the apps that have a map |
-| `anyguide mcp --mode <mode>` | Starts the MCP server, for AI agents |
+| `anyguide mcp` | Starts the MCP server, for AI agents |
 
-`<window>` is part of the window's title, or the program's name without `.exe`. `<target>` is the name of the control. Use quotes if it has spaces: `anyguide press calculator "Square root"`.
+`<window>` is part of the window's title, or the program's name. `<target>` is the name of the control. Use quotes if it has spaces: `anyguide press calculator "Square root"`.
 
-`anyguide ask` is also there, but it does not work yet. See [Being built](#being-built).
+## For developers: other AI agents (MCP)
 
-## Use it with an AI agent (MCP)
-
-MCP is a common way to give tools to AI agents. Most MCP clients accept a block like this:
+MCP is a common way to give tools to AI agents. With it, your own agent can use AnyGuide under the same safety rules. Most MCP clients accept a block like this:
 
 ```json
 {
@@ -121,28 +175,9 @@ MCP is a common way to give tools to AI agents. Most MCP clients accept a block 
 
 Put it wherever your own client keeps its MCP settings, and change the path to where your `anyguide.exe` is. Keep the double backslashes. Then restart the client.
 
-Change `teach` to `help` or `do` if you want the agent to act for you. The agent cannot change the mode through AnyGuide.
-
-Then ask your agent something like: "Show me how to turn on dark mode in this app."
+`teach` is "Show me how". Use `help` for "Help me, ask each time", or `do` for "Do it for me". The agent cannot change the mode through AnyGuide.
 
 All tools and replies are described in [docs/MCP.md](docs/MCP.md).
-
-## Being built
-
-These are not ready yet:
-
-- an app window, so you do not need the command line;
-- a built-in AI, so you can ask in your own words without another program (`anyguide ask`);
-- reading apps that draw their own buttons, which Windows UI Automation cannot see.
-
-## Limits today
-
-- Windows only. It is developed on Windows 11.
-- It cannot see or press Windows admin prompts ("Do you want to allow this app to make changes?"). Windows blocks this on purpose, and you must answer them yourself. Apps that run as administrator can also be out of reach.
-- It sees only what is on the screen now. If a button is hidden in a closed menu, the menu must be opened first.
-- It cannot read pictures, games or other custom-drawn content.
-- If two open windows match the name you give, it uses the one on top. Close the other one, or use more of the title.
-- It notices clicks with the main mouse button. If you use the keyboard, it keeps waiting until the time is up.
 
 ## Help and contribute
 
@@ -150,4 +185,4 @@ Found a bug or have an idea? [Open an issue](https://github.com/TheLunatic1/anyg
 
 ## Licence
 
-[Apache License 2.0](LICENSE). See also [NOTICE](NOTICE).
+[Apache License 2.0](LICENSE). See also [NOTICE](NOTICE) and [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
