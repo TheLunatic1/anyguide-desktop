@@ -1,6 +1,7 @@
 //! AnyGuide: shows you how, or does it for you, anywhere on your desktop.
 
 mod act;
+mod app;
 mod brain;
 mod config;
 mod launch;
@@ -19,8 +20,9 @@ use clap::{Parser, Subcommand};
 #[derive(Parser)]
 #[command(version, about)]
 struct Cli {
+    /// Opens the app window when left out
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
 }
 
 #[derive(Subcommand)]
@@ -77,7 +79,10 @@ enum Command {
 
 fn main() -> Result<()> {
     system::enable_dpi_awareness();
-    match Cli::parse().command {
+    let Some(command) = Cli::parse().command else {
+        return app::run();
+    };
+    match command {
         Command::Windows => {
             for w in ui::Ui::new()?.windows()? {
                 println!("{:<28} {}", w.exe, w.title);
