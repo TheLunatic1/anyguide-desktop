@@ -1,321 +1,739 @@
-//! What each screen looks like.
+//! What each screen looks like: one bar, with the ways of helping below it.
 
-use iced::widget::{
-    Column, button, column, container, mouse_area, pick_list, row, scrollable, space, text,
-    text_input,
+use gpui_kit::assets::IconName;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::Input;
+use gpui_kit::component::select::Select;
+use gpui_kit::component::{Disableable as _, Icon, Selectable as _, Sizable as _};
+use gpui_kit::{
+    AnyElement, Context, FontWeight, InteractiveElement as _, IntoElement, MouseButton,
+    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _, Window,
+    div, px,
 };
-use iced::{Center, Element, Fill, Left, window};
 
-use super::ai::{Ai, Model};
-use super::state::{Focus, Job, Line, MODES, Models, Screen, Settings, State, Status};
-use super::{App, Message, look};
+use super::ai::Ai;
+use super::look::{self, Colors, hsla};
+use super::state::{Job, Line, MODES, Models, Screen, Settings, State, Status};
+use super::{App, Strip};
 use crate::act::Mode;
 use crate::brain::Destination;
 
-// Names of the fields, used to put the cursor in them.
-pub const GOAL: &str = "goal";
-pub const MODEL: &str = "model";
-const ADDRESS: &str = "address";
-const KEY: &str = "key";
+const BAR: f32 = 22.;
+const BODY: f32 = 16.;
+const SMALL: f32 = 15.;
 
-const TITLE: u32 = 30;
-const LARGE: u32 = 20;
-const BODY: u32 = 18;
-const SMALL: u32 = 16;
-
-/// The room for a ring around something.
-const RING: u16 = 4;
-
-type View<'a> = Element<'a, Message>;
-
-pub fn field_of(focus: Focus) -> Option<&'static str> {
-    match focus {
-        Focus::Goal => Some(GOAL),
-        Focus::Address => Some(ADDRESS),
-        Focus::Key => Some(KEY),
-        Focus::Model => Some(MODEL),
-        _ => None,
-    }
-}
-
-pub(super) fn view(app: &App, id: window::Id) -> View<'_> {
-    let state = &app.state;
-    if id == app.strip.id {
-        return match &state.job {
-            Some(job) => strip(job, state.hotkey),
-            None => space().into(),
+impl Render for App {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.before_drawing(window, cx);
+        let c = look::colors(window.appearance());
+        let screen = match self.state.screen {
+            Screen::Welcome => self.welcome(c, cx),
+            Screen::Home => self.home(c, cx),
+            Screen::Settings => self.settings(c, cx),
         };
+        div()
+            .id("anyguide")
+            .size_full()
+            .overflow_y_scroll()
+            .bg(hsla(c.face))
+            .text_color(hsla(c.text))
+            .text_size(px(BODY))
+            .font_family("Segoe UI")
+            .on_key_down(cx.listener(|app, e: &gpui_kit::KeyDownEvent, _, cx| {
+                if e.keystroke.key == "escape" {
+                    app.escape(cx);
+                }
+            }))
+            .capture_key_down(cx.listener(|app, e: &gpui_kit::KeyDownEvent, _, cx| {
+                if app.state.screen != Screen::Home {
+                    return;
+                }
+                let by = match e.keystroke.key.as_str() {
+                    "down" => 1,
+                    "up" => -1,
+                    _ => return,
+                };
+                app.step_mode(by, cx);
+                cx.stop_propagation();
+            }))
+            .child(screen)
     }
-    let screen = match state.screen {
-        Screen::Welcome => welcome(state),
-        Screen::Home => home(state),
-        Screen::Settings => settings(state),
-    };
-    // Scrolls when the window is small or the display scaling is large.
-    scrollable(container(screen).padding([24, 28]))
-        .width(Fill)
-        .height(Fill)
-        .style(look::scroll)
-        .into()
 }
 
-fn welcome(state: &State) -> View<'_> {
-    let points = [
-        (
-            "It shows you where to click",
-            "Say what you want to do. AnyGuide puts a glowing ring around the next thing to click, \
-             in any app.",
-        ),
-        (
-            "Nothing is clicked without you",
-            "It starts in \"Show me how\", where you do every click. It only clicks or types for \
-             you if you choose that.",
-        ),
-        (
-            "What it can see",
-            "While it works, it reads the windows you have open. What it reads goes to the AI you \
-             choose next, which can be one that runs on this PC.",
-        ),
-    ];
-    let points = points.map(|(title, about)| {
-        row![
-            container(dot(10.0)).padding([8, 0]),
-            column![
-                text(title).size(LARGE).font(look::STRONG),
-                text(about).size(BODY)
-            ]
-            .spacing(4),
-        ]
-        .spacing(14)
-        .into()
-    });
-    let next = focusable(
-        state,
-        Focus::Continue,
-        main_button("Choose an AI").on_press(Message::Show(Screen::Settings)),
-    );
-    column![
-        inset(mark(44.0)),
-        inset(text("Welcome to AnyGuide").size(TITLE).font(look::STRONG)),
-        inset(Column::with_children(points).spacing(20)),
-        next,
-    ]
-    .spacing(24)
-    .into()
-}
-
-fn home(state: &State) -> View<'_> {
-    let settings = focusable(
-        state,
-        Focus::OpenSettings,
-        other_button("Settings").on_press(Message::Show(Screen::Settings)),
-    );
-    let header = row![
-        inset(mark(26.0)),
-        text("AnyGuide").size(LARGE).font(look::STRONG),
-        space().width(Fill),
-        settings
-    ]
-    .spacing(10)
-    .align_y(Center);
-
-    let (question, hint, go) = match &state.answer {
-        None => (
-            "What do you want to do?",
-            "For example: make the text bigger",
-            "Start",
-        ),
-        Some(_) => ("What next?", "Type your reply", "Send"),
-    };
-    let goal = text_input(hint, &state.goal)
-        .id(GOAL)
-        .on_input(Message::Goal)
-        .on_submit(Message::Start)
-        .size(LARGE)
-        .padding(16)
-        .style(look::field);
-
-    let modes = MODES.map(|mode| {
-        let (title, about) = describe(mode);
-        let choice = option(title, about, state.mode == mode, Message::Mode(mode));
-        focusable(state, Focus::Mode(mode), choice)
-    });
-
-    let ready = !state.goal.trim().is_empty();
-    let start = main_button(go).on_press_maybe(ready.then_some(Message::Start));
-    let new_task = state.answer.is_some().then(|| {
-        let button = other_button("New task").on_press(Message::NewTask);
-        focusable(state, Focus::NewTask, button)
-    });
-    let answer = state.answer.as_ref().map(|answer| {
-        let words = column![
-            text("AnyGuide said").size(SMALL).style(look::quiet),
-            text(answer).size(BODY)
+impl App {
+    fn welcome(&self, c: Colors, cx: &mut Context<Self>) -> AnyElement {
+        let points = [
+            (
+                "It shows you where to click",
+                "Say what you want to do. AnyGuide puts a glowing ring around the next thing to \
+                 click, in any app.",
+            ),
+            (
+                "Nothing is clicked without you",
+                "It starts in \"Show me how\", where you do every click. It only clicks or types \
+                 for you if you choose that.",
+            ),
+            (
+                "What it can see",
+                "While it works, it reads the windows you have open. What it reads goes to the AI \
+                 you choose next, which can be one that runs on this PC.",
+            ),
         ];
-        inset(
-            container(words.spacing(4))
-                .padding(14)
-                .width(Fill)
-                .style(look::note),
-        )
-    });
+        let points = points.map(|(title, about)| {
+            div()
+                .flex()
+                .gap(px(14.))
+                .child(div().mt(px(7.)).child(dot(10.)))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(strong(title))
+                        .child(div().text_color(hsla(c.soft)).child(about)),
+                )
+        });
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(20.))
+            .p(px(28.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(12.))
+                    .child(mark(30.))
+                    .child(strong("Welcome to AnyGuide").text_size(px(26.))),
+            )
+            .children(points)
+            .child(
+                div().flex().child(
+                    Button::new("continue")
+                        .primary()
+                        .large()
+                        .label("Choose an AI")
+                        .on_click(cx.listener(|app, _, _, cx| app.show(Screen::Settings, cx))),
+                ),
+            )
+            .into_any_element()
+    }
 
-    column![
-        header,
-        answer,
-        column![
-            inset(text(question).size(TITLE).font(look::STRONG)),
-            container(goal).padding(RING).style(look::glow),
-        ]
-        .spacing(12),
-        Column::with_children(modes).spacing(2),
-        row![focusable(state, Focus::Start, start), new_task]
-            .spacing(8)
-            .align_y(Center),
-        inset(text(reopen_hint(state)).size(SMALL).style(look::quiet)),
-    ]
-    .spacing(20)
-    .into()
+    fn home(&self, c: Colors, cx: &mut Context<Self>) -> AnyElement {
+        let state = &self.state;
+        let hint = match state.answer {
+            None => "What do you want to do?",
+            Some(_) => "Type your reply",
+        };
+        let bar = div()
+            .flex()
+            .items_center()
+            .gap(px(12.))
+            .h(px(68.))
+            .pl(px(22.))
+            .pr(px(14.))
+            .child(div().size(px(10.)).child(dot(10.)))
+            .child(
+                div().flex_1().min_w_0().child(
+                    Input::new(&self.goal)
+                        .appearance(false)
+                        .aria_label(hint)
+                        .text_size(px(BAR)),
+                ),
+            )
+            .child(
+                Button::new("settings")
+                    .ghost()
+                    .icon(Icon::new(IconName::Settings2))
+                    .accessibility_label("Settings")
+                    .tooltip("Settings")
+                    .on_click(cx.listener(|app, _, _, cx| app.show(Screen::Settings, cx))),
+            );
+
+        let answer = state.answer.as_ref().map(|answer| {
+            div()
+                .px(px(22.))
+                .py(px(14.))
+                .border_t_1()
+                .border_color(hsla(c.line))
+                .child(
+                    div()
+                        .text_color(hsla(c.soft))
+                        .text_size(px(SMALL))
+                        .child("AnyGuide said"),
+                )
+                .child(answer.clone())
+        });
+
+        let rows = MODES.map(|mode| {
+            let (title, about, icon) = describe(mode);
+            let on = state.mode == mode;
+            Button::new(SharedString::from(format!("mode-{title}")))
+                .ghost()
+                .selected(on)
+                .accessibility_label(title)
+                .w_full()
+                .h_auto()
+                .justify_start()
+                .px(px(14.))
+                .py(px(11.))
+                .rounded(px(8.))
+                .when_on(on, c.pick)
+                .on_click(cx.listener(move |app, _, _, cx| app.set_mode(mode, cx)))
+                .child(
+                    div()
+                        .flex()
+                        .w_full()
+                        .items_center()
+                        .gap(px(14.))
+                        .child(mode_icon(icon, if on { c.text } else { c.soft }))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_left()
+                                .child(strong(title))
+                                .child(
+                                    div()
+                                        .text_size(px(SMALL))
+                                        .text_color(hsla(c.soft))
+                                        .child(about),
+                                ),
+                        )
+                        .children(on.then(|| keys(c, &["Enter"]))),
+                )
+        });
+
+        let ready = !state.goal.trim().is_empty();
+        let go = if state.answer.is_some() {
+            "Send"
+        } else {
+            "Start"
+        };
+        let new_task = state.answer.is_some().then(|| {
+            Button::new("new-task")
+                .outline()
+                .label("New task")
+                .on_click(cx.listener(|app, _, _, cx| app.new_task(cx)))
+        });
+        let foot = div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .px(px(22.))
+            .py(px(11.))
+            .border_t_1()
+            .border_color(hsla(c.line))
+            .text_size(px(14.))
+            .text_color(hsla(c.soft))
+            .child(reopen_hint(state, c))
+            .child(div().flex_1())
+            .children(new_task)
+            .child(
+                Button::new("start")
+                    .primary()
+                    .label(go)
+                    .disabled(!ready)
+                    .on_click(cx.listener(|app, _, _, cx| app.start(cx))),
+            );
+
+        div()
+            .flex()
+            .flex_col()
+            .child(bar)
+            .children(answer)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .p(px(8.))
+                    .border_t_1()
+                    .border_color(hsla(c.line))
+                    .children(rows),
+            )
+            .child(foot)
+            .into_any_element()
+    }
+
+    fn settings(&self, c: Colors, cx: &mut Context<Self>) -> AnyElement {
+        let s = &self.state.settings;
+        let head = div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .h(px(60.))
+            .px(px(12.))
+            .child(
+                Button::new("back")
+                    .ghost()
+                    .icon(Icon::new(IconName::ChevronLeft))
+                    .accessibility_label("Back")
+                    .on_click(cx.listener(|app, _, _, cx| app.show(Screen::Home, cx))),
+            )
+            .child(strong("Settings").text_size(px(18.)));
+
+        let note = s.note.as_ref().map(|note| {
+            div()
+                .mx(px(22.))
+                .mb(px(10.))
+                .p(px(12.))
+                .rounded(px(8.))
+                .bg(hsla(c.pick))
+                .child(note.clone())
+        });
+
+        let choices =
+            [(Ai::Local, "Free, on this PC"), (Ai::Cloud, "Anthropic")].map(|(ai, label)| {
+                let on = s.ai == ai;
+                let button = Button::new(SharedString::from(format!("ai-{label}")))
+                    .label(label)
+                    .selected(on)
+                    .ghost()
+                    .flex_1()
+                    .when_on(on, c.face)
+                    .on_click(cx.listener(move |app, _, _, cx| app.choose_ai(ai, cx)));
+                if on {
+                    button.font_weight(FontWeight::SEMIBOLD)
+                } else {
+                    button
+                }
+            });
+        let ai = div()
+            .flex()
+            .gap(px(3.))
+            .p(px(3.))
+            .rounded(px(9.))
+            .bg(hsla(c.pick))
+            .children(choices);
+        let about_ai = match s.ai {
+            Ai::Local => "Ollama, or any server that works like OpenAI's. No account.",
+            Ai::Cloud => "Needs a key from your Anthropic account. Use costs money.",
+        };
+
+        let mut rows = vec![setting(
+            c,
+            "AI",
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .child(ai)
+                .child(
+                    div()
+                        .text_size(px(SMALL))
+                        .text_color(hsla(c.soft))
+                        .child(about_ai),
+                )
+                .into_any_element(),
+        )];
+        if s.ai == Ai::Local {
+            let address = Input::new(&self.address).aria_label("Server address");
+            rows.push(setting(c, "Server address", address.into_any_element()));
+        }
+        if s.takes_key() {
+            rows.push(self.key_row(c, cx));
+        }
+        rows.push(self.model_row(c, cx));
+        if let Some(hotkey) = self.state.hotkey {
+            let parts: Vec<&str> = hotkey.split(" + ").collect();
+            rows.push(setting(c, "Shortcut", keys(c, &parts)));
+        }
+
+        let foot = div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .px(px(22.))
+            .py(px(11.))
+            .border_t_1()
+            .border_color(hsla(c.line))
+            .text_size(px(14.))
+            .text_color(hsla(c.soft))
+            .child(keys(c, &["Esc"]))
+            .child("goes back without saving")
+            .child(div().flex_1())
+            .child(
+                Button::new("save")
+                    .primary()
+                    .label("Save")
+                    .on_click(cx.listener(|app, _, _, cx| app.save(cx))),
+            );
+
+        div()
+            .flex()
+            .flex_col()
+            .child(head)
+            .children(note)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .px(px(22.))
+                    .py(px(6.))
+                    .border_t_1()
+                    .border_color(hsla(c.line))
+                    .children(rows),
+            )
+            .child(
+                div()
+                    .px(px(22.))
+                    .pt(px(4.))
+                    .pb(px(16.))
+                    .text_size(px(SMALL))
+                    .text_color(hsla(c.soft))
+                    .child(privacy(s)),
+            )
+            .child(foot)
+            .into_any_element()
+    }
+
+    /// The saved key itself is never shown, only that there is one.
+    fn key_row(&self, c: Colors, cx: &mut Context<Self>) -> AnyElement {
+        let s = &self.state.settings;
+        let saved = s.choice().key_saved;
+        let label = match s.ai {
+            Ai::Local => "Key, if needed",
+            Ai::Cloud => "Anthropic key",
+        };
+        let status = if saved {
+            "Saved in Windows. Paste a new one to replace it."
+        } else {
+            "Windows keeps it, not AnyGuide's files."
+        };
+        let remove = saved.then(|| {
+            Button::new("remove-key")
+                .outline()
+                .label("Remove")
+                .on_click(cx.listener(|app, _, _, cx| app.remove_key(cx)))
+        });
+        let entry = div()
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .child(
+                div()
+                    .flex()
+                    .gap(px(8.))
+                    .items_center()
+                    .child(
+                        div()
+                            .flex_1()
+                            .child(Input::new(&self.key).mask_toggle().aria_label(label)),
+                    )
+                    .children(remove),
+            )
+            .child(
+                div()
+                    .text_size(px(SMALL))
+                    .text_color(hsla(c.soft))
+                    .child(status),
+            );
+        setting(c, label, entry.into_any_element())
+    }
+
+    fn model_row(&self, c: Colors, cx: &mut Context<Self>) -> AnyElement {
+        let s = &self.state.settings;
+        let (entry, swap): (AnyElement, _) = match &self.models {
+            Some((_, list)) if s.picking() => (
+                Select::new(list)
+                    .accessibility_label("Model")
+                    .into_any_element(),
+                Button::new("swap-model")
+                    .ghost()
+                    .label("Type a name")
+                    .on_click(cx.listener(|app, _, _, cx| app.type_model(cx))),
+            ),
+            _ => (
+                Input::new(&self.model)
+                    .aria_label("Model")
+                    .into_any_element(),
+                Button::new("swap-model")
+                    .ghost()
+                    .label("Show list")
+                    .on_click(cx.listener(|app, _, _, cx| app.find_models(cx))),
+            ),
+        };
+        let help = match &s.models {
+            Models::Looking => Some("Looking for models..."),
+            Models::Failed(why) => Some(why.as_str()),
+            Models::Unknown if s.ai == Ai::Cloud && !s.cloud.key_saved => {
+                Some("The list of models can be shown once your key is saved.")
+            }
+            _ => None,
+        };
+        let entry = div()
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .child(
+                div()
+                    .flex()
+                    .gap(px(8.))
+                    .items_center()
+                    .child(div().flex_1().min_w_0().child(entry))
+                    .child(swap),
+            )
+            .children(help.map(|help| {
+                div()
+                    .text_size(px(SMALL))
+                    .text_color(hsla(c.soft))
+                    .child(help.to_string())
+            }));
+        setting(c, "Model", entry.into_any_element())
+    }
 }
 
-fn describe(mode: Mode) -> (&'static str, &'static str) {
-    match mode {
-        Mode::Teach => (
-            "Show me how",
-            "Points at what to click. You do every click.",
+impl Render for Strip {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let c = look::colors(window.appearance());
+        let app = self.app.read(cx);
+        let body = match &app.state.job {
+            Some(job) => strip(job, app.state.hotkey, c, &self.app),
+            None => div().into_any_element(),
+        };
+        div()
+            .size_full()
+            .bg(hsla(c.face))
+            .text_color(hsla(c.text))
+            .text_size(px(BODY))
+            .font_family("Segoe UI")
+            .border_1()
+            .border_color(hsla(c.line))
+            .child(body)
+    }
+}
+
+fn strip(job: &Job, hotkey: Option<&str>, c: Colors, app: &gpui_kit::Entity<App>) -> AnyElement {
+    let (title, about): (String, Option<String>) = match &job.status {
+        Status::Working => {
+            let now = job.lines.last().map(|line| match line {
+                Line::Said(words) | Line::Step(words) => words.clone(),
+            });
+            let title = match (now, job.thinking) {
+                (Some(now), _) => now,
+                (None, _) => job.goal.clone(),
+            };
+            let about = match hotkey {
+                _ if job.thinking => Some("Thinking...".into()),
+                Some(keys) => Some(format!("To stop, press {keys}.")),
+                None => None,
+            };
+            (title, about)
+        }
+        Status::Stopping => (
+            "Stopping...".into(),
+            Some("The current step ends first. If something is still glowing, press Esc.".into()),
         ),
+        Status::Stopped => (
+            "Stopped".into(),
+            Some("Nothing more will happen. You can reply to continue.".into()),
+        ),
+        Status::Answered(words) => ("AnyGuide says".into(), Some(words.clone())),
+        Status::Failed(words) => ("That did not work".into(), Some(words.clone())),
+    };
+
+    // Earlier lines while working; notices that came too late to read after.
+    let earlier: Vec<(bool, String)> = match &job.status {
+        Status::Working | Status::Stopping => {
+            let skip_last = usize::from(matches!(job.status, Status::Working));
+            let n = job.lines.len().saturating_sub(skip_last);
+            job.lines[..n]
+                .iter()
+                .map(|line| match line {
+                    Line::Step(words) => (true, words.clone()),
+                    Line::Said(words) => (false, words.clone()),
+                })
+                .collect()
+        }
+        Status::Answered(_) | Status::Failed(_) => job
+            .unread()
+            .map(|words| (false, words.to_string()))
+            .collect(),
+        Status::Stopped => Vec::new(),
+    };
+    let earlier = (!earlier.is_empty()).then(|| {
+        div()
+            .id("steps")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .px(px(20.))
+            .py(px(10.))
+            .border_b_1()
+            .border_color(hsla(c.line))
+            .text_size(px(SMALL))
+            .text_color(hsla(c.soft))
+            .children(earlier.into_iter().map(|(step, words)| {
+                div()
+                    .flex()
+                    .gap(px(12.))
+                    .py(px(3.))
+                    .child(div().w(px(18.)).children(
+                        step.then(|| Icon::new(IconName::Check).text_color(hsla(c.soft))),
+                    ))
+                    .child(div().flex_1().child(words))
+            }))
+    });
+
+    let listen = |f: fn(&mut App, &mut Context<App>)| {
+        let app = app.clone();
+        move |_: &gpui_kit::ClickEvent, _: &mut Window, cx: &mut gpui_kit::App| {
+            app.update(cx, f);
+        }
+    };
+    let buttons: Vec<Button> = match &job.status {
+        Status::Working => vec![
+            Button::new("stop")
+                .primary()
+                .large()
+                .icon(Icon::new(IconName::Square))
+                .label("Stop")
+                .on_click(listen(App::stop)),
+        ],
+        Status::Stopping => vec![
+            Button::new("stop")
+                .primary()
+                .large()
+                .label("Stopping...")
+                .disabled(true),
+        ],
+        Status::Failed(_) => {
+            let first = if job.needs_new_task() {
+                Button::new("new-task")
+                    .label("New task")
+                    .on_click(listen(App::new_task))
+            } else {
+                Button::new("reply")
+                    .label("Try again")
+                    .on_click(listen(App::open))
+            };
+            vec![
+                first.primary(),
+                Button::new("settings")
+                    .outline()
+                    .label("Settings")
+                    .on_click(listen(|app, cx| app.show(Screen::Settings, cx))),
+                Button::new("close")
+                    .ghost()
+                    .label("Close")
+                    .on_click(listen(App::put_away)),
+            ]
+        }
+        Status::Stopped | Status::Answered(_) => vec![
+            Button::new("reply")
+                .primary()
+                .label("Reply")
+                .on_click(listen(App::open)),
+            Button::new("new-task")
+                .outline()
+                .label("New task")
+                .on_click(listen(App::new_task)),
+            Button::new("close")
+                .ghost()
+                .label("Close")
+                .on_click(listen(App::put_away)),
+        ],
+    };
+    let ended = !job.working();
+    let drag = app.clone();
+    let now = div()
+        .id("now")
+        .flex()
+        .gap(px(14.))
+        .items_center()
+        .pl(px(20.))
+        .pr(px(13.))
+        .py(px(13.))
+        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+            drag.read(cx).drag_strip()
+        })
+        .child(div().w(px(18.)).flex().justify_center().child(dot(10.)))
+        .child(
+            div()
+                .id("words")
+                .flex_1()
+                .min_w_0()
+                .max_h(px(140.))
+                .overflow_y_scroll()
+                .child(strong(title))
+                .children(about.map(|about| {
+                    div()
+                        .text_size(px(SMALL))
+                        .text_color(hsla(if ended { c.text } else { c.soft }))
+                        .child(about)
+                })),
+        );
+    let (now, buttons) = if ended {
+        let row = div()
+            .flex()
+            .gap(px(8.))
+            .px(px(20.))
+            .pb(px(14.))
+            .children(buttons);
+        (now, Some(row))
+    } else {
+        (now.children(buttons), None)
+    };
+    div()
+        .size_full()
+        .flex()
+        .flex_col()
+        .justify_end()
+        .children(earlier)
+        .child(now)
+        .children(buttons)
+        .into_any_element()
+}
+
+/// The bundled icons have no ring around a dot, so "Show me how" draws its own.
+fn describe(mode: Mode) -> (&'static str, &'static str, Option<IconName>) {
+    match mode {
+        Mode::Teach => ("Show me how", "AnyGuide points. You do every click.", None),
         Mode::Help => (
             "Help me, ask each time",
-            "Clicks and types for you, but asks before each step.",
+            "It clicks for you, and asks before each step.",
+            Some(IconName::CircleCheck),
         ),
         Mode::Do => (
             "Do it for me",
-            "Works on its own. Asks before anything risky.",
+            "It works alone, and asks before anything risky.",
+            Some(IconName::Play),
         ),
     }
 }
 
-fn reopen_hint(state: &State) -> String {
+fn mode_icon(icon: Option<IconName>, color: u32) -> AnyElement {
+    match icon {
+        Some(icon) => Icon::new(icon).text_color(hsla(color)).into_any_element(),
+        None => div()
+            .size(px(16.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_full()
+            .border(px(1.5))
+            .border_color(hsla(color))
+            .child(div().size(px(4.)).rounded_full().bg(hsla(color)))
+            .into_any_element(),
+    }
+}
+
+fn reopen_hint(state: &State, c: Colors) -> AnyElement {
     match (state.hotkey, state.tray) {
-        (Some(keys), _) => format!("Press {keys} at any time to open or hide this window."),
-        (None, true) => "To open this window again, click AnyGuide next to the clock.".into(),
-        (None, false) => "Closing this window quits AnyGuide.".into(),
+        (Some(hotkey), _) => {
+            let parts: Vec<&str> = hotkey.split(" + ").collect();
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .child(keys(c, &parts))
+                .child("opens or hides this anywhere")
+                .into_any_element()
+        }
+        (None, true) => "Click AnyGuide next to the clock to open this again.".into_any_element(),
+        (None, false) => "Closing this window quits AnyGuide.".into_any_element(),
     }
-}
-
-fn settings(state: &State) -> View<'_> {
-    let s = &state.settings;
-    let choices = [
-        (
-            Ai::Local,
-            "A free AI on this PC",
-            "Needs a program such as Ollama. No account.",
-        ),
-        (
-            Ai::Cloud,
-            "Anthropic",
-            "Needs a key from your Anthropic account. Use costs money.",
-        ),
-    ]
-    .map(|(ai, title, about)| {
-        let choice = option(title, about, s.ai == ai, Message::Ai(ai));
-        focusable(state, Focus::Ai(ai), choice)
-    });
-
-    let address = (s.ai == Ai::Local).then(|| {
-        let address = field("http://127.0.0.1:11434/v1", &s.local.address, ADDRESS)
-            .on_input(Message::Address)
-            .on_submit(Message::FindModels);
-        inset(labelled("Server address", address.into()))
-    });
-    let note = s.note.as_ref().map(|note| {
-        let note = container(text(note).size(BODY)).padding(14).width(Fill);
-        inset(note.style(look::note))
-    });
-    let back = other_button("Back").on_press(Message::Show(Screen::Home));
-    let save = main_button("Save").on_press(Message::Save);
-    column![
-        inset(text("Choose your AI").size(TITLE).font(look::STRONG)),
-        note,
-        Column::with_children(choices).spacing(2),
-        address,
-        s.takes_key().then(|| inset(key(state))),
-        inset(model(state)),
-        inset(text(privacy(s)).size(SMALL).style(look::quiet)),
-        row![
-            focusable(state, Focus::Save, save),
-            focusable(state, Focus::Back, back),
-        ]
-        .spacing(8)
-        .align_y(Center),
-    ]
-    .spacing(16)
-    .into()
-}
-
-/// The saved key itself is never shown, only that there is one.
-fn key(state: &State) -> View<'_> {
-    let s = &state.settings;
-    let saved = s.choice().key_saved;
-    let label = match s.ai {
-        Ai::Local => "Key, if this server needs one",
-        Ai::Cloud => "Anthropic key",
-    };
-    let hint = if saved {
-        "Saved. Paste a new one to replace it"
-    } else {
-        "Paste your key here"
-    };
-    let entry = field(hint, &s.key, KEY)
-        .secure(true)
-        .on_input(Message::Key)
-        .on_submit(Message::Save);
-    let remove = saved.then(|| {
-        let button = other_button("Remove").on_press(Message::RemoveKey);
-        focusable(state, Focus::RemoveKey, button)
-    });
-    labelled(label, row![entry, remove].spacing(8).align_y(Center).into())
-}
-
-fn model(state: &State) -> View<'_> {
-    let s = &state.settings;
-    let chosen = &s.choice().model;
-    let (entry, swap): (View, _) = match &s.models {
-        Models::Found(list) if s.picking() => {
-            let list = pick_list(list.as_slice(), Some(chosen), Message::Model)
-                .width(Fill)
-                .padding(14)
-                .text_size(BODY)
-                .style(look::picker)
-                .menu_style(look::menu);
-            let list = focusable(state, Focus::ModelList, list);
-            (list, ("Type a name", Message::TypeModel))
-        }
-        _ => {
-            let typed = field("Leave empty to let AnyGuide choose", &chosen.0, MODEL)
-                .on_input(|name| Message::Model(Model(name)))
-                .on_submit(Message::Save);
-            (typed.into(), ("Show list", Message::FindModels))
-        }
-    };
-    let help = match &s.models {
-        Models::Looking => Some("Looking for models..."),
-        Models::Failed(why) => Some(why.as_str()),
-        Models::Unknown if s.ai == Ai::Cloud && !s.cloud.key_saved => {
-            Some("The list of models can be shown once your key is saved.")
-        }
-        _ => None,
-    };
-    let swap = other_button(swap.0).on_press(swap.1);
-    column![
-        text("Model").size(BODY).font(look::STRONG),
-        row![entry, focusable(state, Focus::SwapModelEntry, swap)]
-            .spacing(8)
-            .align_y(Center),
-        help.map(|help| text(help).size(SMALL).style(look::quiet)),
-    ]
-    .spacing(6)
-    .into()
 }
 
 fn privacy(s: &Settings) -> &'static str {
@@ -334,218 +752,71 @@ fn privacy(s: &Settings) -> &'static str {
     }
 }
 
-fn strip<'a>(job: &'a Job, hotkey: Option<&str>) -> View<'a> {
-    let title = match &job.status {
-        Status::Working if job.thinking => "Thinking...",
-        Status::Working => "Working on it",
-        Status::Stopping => "Stopping...",
-        Status::Stopped => "Stopped",
-        Status::Answered(_) => "AnyGuide says",
-        Status::Failed(_) => "That did not work",
-    };
-    let heading = row![
-        mark(22.0),
-        text(title).size(LARGE).font(look::STRONG),
-        space().width(Fill)
-    ]
-    .spacing(10)
-    .align_y(Center);
-
-    let body: View = match &job.status {
-        Status::Answered(words) | Status::Failed(words) => {
-            let notices = job
-                .unread()
-                .map(|n| text(n).size(SMALL).style(look::quiet).into());
-            Column::with_children(notices)
-                .push(text(words).size(BODY))
-                .spacing(8)
-                .into()
-        }
-        Status::Stopped => text("Nothing more will happen. You can reply to continue.")
-            .size(BODY)
-            .into(),
-        Status::Stopping => {
-            text("The current step ends first. If something is still glowing, press Esc.")
-                .size(BODY)
-                .into()
-        }
-        Status::Working if job.lines.is_empty() => {
-            text(&job.goal).size(BODY).style(look::quiet).into()
-        }
-        Status::Working => lines(&job.lines),
-    };
-    // While working, the newest line is the one to see.
-    let body = scrollable(
-        container(body)
-            .width(Fill)
-            .padding(iced::padding::right(14)),
-    )
-    .width(Fill)
-    .height(Fill)
-    .style(look::scroll);
-    let body = if job.working() {
-        body.anchor_bottom()
-    } else {
-        body
-    };
-
-    let buttons: View = match &job.status {
-        Status::Working => {
-            let keys = hotkey.map(|keys| text(format!("or press {keys}")).size(SMALL));
-            let label = row![text("Stop").size(LARGE).font(look::STRONG), keys]
-                .spacing(12)
-                .align_y(Center);
-            wide(label).on_press(Message::Stop).into()
-        }
-        Status::Stopping => wide(text("Stopping...").size(LARGE).font(look::STRONG)).into(),
-        Status::Failed(_) if job.needs_new_task() => row![
-            main_button("New task").on_press(Message::NewTask),
-            other_button("Settings").on_press(Message::Show(Screen::Settings)),
-            other_button("Close").on_press(Message::PutAway),
-        ]
-        .spacing(10)
-        .into(),
-        Status::Failed(_) => row![
-            main_button("Try again").on_press(Message::Reply),
-            other_button("Settings").on_press(Message::Show(Screen::Settings)),
-            other_button("Close").on_press(Message::PutAway),
-        ]
-        .spacing(10)
-        .into(),
-        Status::Stopped | Status::Answered(_) => row![
-            main_button("Reply").on_press(Message::Reply),
-            other_button("New task").on_press(Message::NewTask),
-            other_button("Close").on_press(Message::PutAway),
-        ]
-        .spacing(10)
-        .into(),
-    };
-
-    container(
-        column![
-            // The strip can be moved by its heading, like a title bar.
-            mouse_area(heading)
-                .on_press(Message::MoveStrip)
-                .interaction(iced::mouse::Interaction::Grab),
-            body,
-            buttons
-        ]
-        .spacing(12),
-    )
-    .padding(18)
-    .width(Fill)
-    .height(Fill)
-    .style(look::strip)
-    .into()
+/// A label and its control, one row of the settings.
+fn setting(c: Colors, label: &'static str, control: AnyElement) -> AnyElement {
+    div()
+        .flex()
+        .items_center()
+        .gap(px(16.))
+        .min_h(px(62.))
+        .py(px(8.))
+        .border_b_1()
+        .border_color(hsla(c.line))
+        .child(div().w(px(150.)).flex_none().child(strong(label)))
+        .child(div().flex_1().min_w_0().child(control))
+        .into_any_element()
 }
 
-fn lines(lines: &[Line]) -> View<'_> {
-    let last = lines.len() - 1;
-    let lines = lines.iter().enumerate().map(|(i, line)| {
-        let words = match line {
-            Line::Said(words) => text(words).size(BODY),
-            Line::Step(words) => text(words).size(SMALL),
-        };
-        if i == last {
-            words.into()
-        } else {
-            words.style(look::quiet).into()
-        }
-    });
-    Column::with_children(lines).spacing(8).into()
+fn keys(c: Colors, names: &[&str]) -> AnyElement {
+    div()
+        .flex()
+        .gap(px(4.))
+        .children(names.iter().map(|name| {
+            div()
+                .px(px(7.))
+                .py(px(3.))
+                .rounded(px(5.))
+                .text_size(px(14.))
+                .text_color(hsla(c.soft))
+                .bg(hsla(c.key))
+                .border_1()
+                .border_color(hsla(c.line))
+                .child(name.to_string())
+        }))
+        .into_any_element()
 }
 
-/// A big button across the whole strip, hard to miss.
-fn wide<'a>(label: impl Into<View<'a>>) -> button::Button<'a, Message> {
-    button(container(label).center_x(Fill))
-        .width(Fill)
-        .padding(14)
-        .style(look::main_button)
+fn strong(text: impl Into<SharedString>) -> gpui_kit::Div {
+    div().font_weight(FontWeight::SEMIBOLD).child(text.into())
 }
 
-fn main_button(label: &str) -> button::Button<'_, Message> {
-    button(text(label).size(LARGE).font(look::STRONG))
-        .padding([12, 26])
-        .style(look::main_button)
+fn dot(side: f32) -> gpui_kit::Div {
+    div()
+        .size(px(side))
+        .flex_none()
+        .rounded_full()
+        .bg(hsla(look::AMBER))
 }
 
-fn other_button(label: &str) -> button::Button<'_, Message> {
-    button(text(label).size(BODY))
-        // As tall as the main button, whose text is larger.
-        .padding([13.3, 18.0])
-        .style(look::other_button)
+/// The app's mark: a ring around a dot.
+fn mark(side: f32) -> gpui_kit::Div {
+    div()
+        .size(px(side))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_full()
+        .border(px(side * 0.15))
+        .border_color(hsla(look::AMBER))
+        .child(dot(side * 0.32))
 }
 
-fn option<'a>(title: &'a str, about: &'a str, on: bool, choose: Message) -> View<'a> {
-    let circle = container(on.then(|| {
-        container(space())
-            .width(8)
-            .height(8)
-            .style(look::dot(look::INK))
-    }))
-    .center(22)
-    .style(look::radio(on));
-    let words = column![
-        text(title).size(LARGE).font(look::STRONG),
-        text(about).size(SMALL).style(look::quiet),
-    ]
-    .spacing(2);
-    button(row![container(circle).padding([3, 0]), words].spacing(14))
-        .width(Fill)
-        .padding([10, 14])
-        .style(look::option(on))
-        .on_press(choose)
-        .into()
+trait OnBackground {
+    fn when_on(self, on: bool, color: u32) -> Self;
 }
 
-fn field<'a>(hint: &str, value: &str, id: &'static str) -> text_input::TextInput<'a, Message> {
-    text_input(hint, value)
-        .id(id)
-        .size(BODY)
-        .padding(14)
-        .style(look::field)
-}
-
-fn labelled<'a>(label: &'a str, field: View<'a>) -> View<'a> {
-    column![text(label).size(BODY).font(look::STRONG), field]
-        .spacing(6)
-        .align_x(Left)
-        .into()
-}
-
-/// Lines things up with the ones that have room for a ring.
-fn inset<'a>(inner: impl Into<View<'a>>) -> View<'a> {
-    container(inner).padding([0, RING]).into()
-}
-
-/// Keeps room for the ring, so nothing moves when the keyboard gets there.
-fn focusable<'a>(state: &State, focus: Focus, inner: impl Into<View<'a>>) -> View<'a> {
-    let focused = state.focus == Some(focus);
-    container(inner)
-        .padding(RING)
-        .style(look::focus_ring(focused))
-        .into()
-}
-
-fn dot<'a>(side: f32) -> View<'a> {
-    container(space())
-        .width(side)
-        .height(side)
-        .style(look::dot(look::AMBER))
-        .into()
-}
-
-/// The app's mark, drawn like the one in `look::mark`.
-fn mark<'a>(side: f32) -> View<'a> {
-    container(dot(side * 0.32))
-        .center(side)
-        .style(move |_| container::Style {
-            border: iced::Border {
-                color: look::AMBER,
-                width: side * 0.15,
-                radius: (side / 2.0).into(),
-            },
-            ..Default::default()
-        })
-        .into()
+impl OnBackground for Button {
+    fn when_on(self, on: bool, color: u32) -> Self {
+        if on { self.bg(hsla(color)) } else { self }
+    }
 }

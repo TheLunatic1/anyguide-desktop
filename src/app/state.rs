@@ -15,26 +15,6 @@ pub enum Screen {
     Settings,
 }
 
-/// Something that can be reached with Tab.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Focus {
-    Continue,
-    Goal,
-    Mode(Mode),
-    Start,
-    NewTask,
-    OpenSettings,
-    Ai(Ai),
-    Address,
-    Key,
-    RemoveKey,
-    Model,
-    ModelList,
-    SwapModelEntry,
-    Save,
-    Back,
-}
-
 pub const MODES: [Mode; 3] = [Mode::Teach, Mode::Help, Mode::Do];
 
 pub struct State {
@@ -44,8 +24,6 @@ pub struct State {
     pub job: Option<Job>,
     /// What AnyGuide said last. While this is set, the person is replying.
     pub answer: Option<String>,
-    /// Only set while the keyboard is being used to move around.
-    pub focus: Option<Focus>,
     pub settings: Settings,
     /// The shortcut Windows gave us, if any was free.
     pub hotkey: Option<&'static str>,
@@ -65,7 +43,6 @@ impl State {
             mode: Mode::Teach,
             job: None,
             answer: None,
-            focus: None,
             settings,
             hotkey: None,
             tray: false,
@@ -85,7 +62,6 @@ impl State {
         }
         if !self.settings.ready {
             self.screen = Screen::Settings;
-            self.focus = None;
             self.settings.note = Some("First, choose the AI that AnyGuide should use.".into());
             return false;
         }
@@ -119,56 +95,11 @@ impl State {
         self.answer = None;
     }
 
-    /// Everything Tab stops at on this screen, from top to bottom.
-    pub fn tab_stops(&self) -> Vec<Focus> {
-        match self.screen {
-            Screen::Welcome => vec![Focus::Continue],
-            Screen::Home => {
-                let mut stops = vec![Focus::Goal];
-                stops.extend(MODES.map(Focus::Mode));
-                stops.push(Focus::Start);
-                if self.answer.is_some() {
-                    stops.push(Focus::NewTask);
-                }
-                stops.push(Focus::OpenSettings);
-                stops
-            }
-            Screen::Settings => {
-                let s = &self.settings;
-                let mut stops = vec![Focus::Ai(Ai::Local), Focus::Ai(Ai::Cloud)];
-                if s.ai == Ai::Local {
-                    stops.push(Focus::Address);
-                }
-                if s.takes_key() {
-                    stops.push(Focus::Key);
-                }
-                if s.choice().key_saved {
-                    stops.push(Focus::RemoveKey);
-                }
-                stops.push(if s.picking() {
-                    Focus::ModelList
-                } else {
-                    Focus::Model
-                });
-                stops.extend([Focus::SwapModelEntry, Focus::Save, Focus::Back]);
-                stops
-            }
-        }
-    }
-
-    pub fn move_focus(&mut self, back: bool) -> Option<Focus> {
-        let stops = self.tab_stops();
-        let now = self
-            .focus
-            .and_then(|f| stops.iter().position(|stop| *stop == f));
-        let next = match (now, back) {
-            (None, false) => 0,
-            (None, true) => stops.len() - 1,
-            (Some(i), false) => (i + 1) % stops.len(),
-            (Some(i), true) => (i + stops.len() - 1) % stops.len(),
-        };
-        self.focus = Some(stops[next]);
-        self.focus
+    /// Moves to the mode above or below, as the arrow keys do.
+    pub fn step_mode(&mut self, by: isize) {
+        let now = MODES.iter().position(|m| *m == self.mode).unwrap_or(0);
+        let next = now.saturating_add_signed(by).min(MODES.len() - 1);
+        self.mode = MODES[next];
     }
 }
 
@@ -394,18 +325,6 @@ impl Settings {
         };
     }
 
-    /// Moves through the list with the arrow keys.
-    pub fn step_model(&mut self, by: isize) {
-        let Models::Found(list) = &self.models else {
-            return;
-        };
-        let now = list.iter().position(|m| *m == self.choice().model);
-        let next = now.map_or(0, |i| i.saturating_add_signed(by));
-        if let Some(model) = list.get(next).cloned() {
-            self.choice_mut().model = model;
-        }
-    }
-
     /// What still has to be filled in before this can work.
     pub fn missing(&self) -> Option<&'static str> {
         match self.ai {
@@ -482,7 +401,6 @@ mod tests {
         let mut s = ended(Ok("Which one?".into()));
         assert_eq!(s.answer.as_deref(), Some("Which one?"));
         assert_eq!(s.goal, "");
-        assert!(s.tab_stops().contains(&Focus::NewTask));
         s.new_task();
         assert_eq!(s.answer, None);
     }
@@ -552,11 +470,14 @@ mod tests {
     }
 
     #[test]
-    fn tab_goes_round_both_ways() {
+    fn the_arrow_keys_stay_inside_the_modes() {
         let mut s = state();
-        assert_eq!(s.move_focus(false), Some(Focus::Goal));
-        assert_eq!(s.move_focus(true), Some(Focus::OpenSettings));
-        assert_eq!(s.move_focus(false), Some(Focus::Goal));
+        s.step_mode(-1);
+        assert_eq!(s.mode, Mode::Teach);
+        s.step_mode(1);
+        s.step_mode(1);
+        s.step_mode(1);
+        assert_eq!(s.mode, Mode::Do);
     }
 
     #[test]
@@ -580,18 +501,6 @@ mod tests {
         assert_eq!(s.destination, Destination::Unknown);
         s.found_destination(new, Destination::Elsewhere);
         assert_eq!(s.destination, Destination::Elsewhere);
-    }
-
-    #[test]
-    fn the_arrow_keys_stay_inside_the_list() {
-        let mut s = settings(Ai::Local);
-        let lookup = s.look_up_models().unwrap();
-        s.found_models(lookup, Ok(vec!["a".into(), "b".into()]));
-        assert_eq!(s.choice().model.to_string(), "Choose for me");
-        for expected in ["a", "b", "b"] {
-            s.step_model(1);
-            assert_eq!(s.choice().model.0, expected);
-        }
     }
 
     #[test]

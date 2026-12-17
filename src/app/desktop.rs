@@ -7,7 +7,7 @@ use std::cell::OnceCell;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicIsize, Ordering};
 
-use iced::futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
+use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
@@ -16,8 +16,8 @@ use windows::Win32::System::Console::{FreeConsole, GetConsoleProcessList};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey, VIRTUAL_KEY,
-    VK_F1, VK_F12,
+    HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey,
+    ReleaseCapture, VIRTUAL_KEY, VK_F1, VK_F12,
 };
 use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
@@ -34,7 +34,7 @@ const MENU_OPEN: i32 = 1;
 const MENU_QUIT: i32 = 2;
 
 /// The size of the strip before display scaling.
-pub const STRIP: (i32, i32) = (440, 250);
+pub const STRIP: (i32, i32) = (500, 230);
 /// Space between the strip and the edges of the screen.
 const MARGIN: i32 = 16;
 
@@ -120,6 +120,28 @@ fn tell(message: u32, strip: isize, main: isize) {
 pub fn focus(window: isize) {
     unsafe {
         let _ = SetForegroundWindow(HWND(window as _));
+    }
+}
+
+/// Shows or hides a window of ours.
+pub fn show(window: isize, visible: bool) {
+    let how = if visible { SW_SHOWNORMAL } else { SW_HIDE };
+    unsafe {
+        let _ = ShowWindow(HWND(window as _), how);
+    }
+}
+
+/// Moves a window with the mouse, as its title bar would.
+pub fn drag(window: isize) {
+    unsafe {
+        let _ = ReleaseCapture();
+        let caption = WPARAM(HTCAPTION as usize);
+        SendMessageW(
+            HWND(window as _),
+            WM_NCLBUTTONDOWN,
+            Some(caption),
+            Some(LPARAM(0)),
+        );
     }
 }
 
