@@ -1,5 +1,9 @@
 //! AnyGuide: shows you how, or does it for you, anywhere on your desktop.
 
+// A window program, so a double click opens no console. The commands borrow
+// the terminal they were started from (see `system::use_parent_console`).
+#![cfg_attr(not(test), windows_subsystem = "windows")]
+
 mod act;
 mod app;
 mod brain;
@@ -90,6 +94,9 @@ enum Command {
 }
 
 fn main() -> Result<()> {
+    if std::env::args_os().len() > 1 {
+        system::use_parent_console();
+    }
     pc::stay_unelevated();
     system::enable_dpi_awareness();
     let Some(command) = Cli::parse().command else {

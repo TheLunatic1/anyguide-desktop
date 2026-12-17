@@ -189,6 +189,13 @@ impl Job {
     }
 }
 
+/// Whether text starts in a script written from right to left, such as
+/// Arabic or Hebrew, going by its first letter.
+pub fn reads_right_to_left(text: &str) -> bool {
+    let first = text.chars().find(|c| c.is_alphabetic());
+    first.is_some_and(|c| matches!(c as u32, 0x0590..=0x08FF | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFF))
+}
+
 /// Errors are written as fragments, such as "no window matches". People get a
 /// sentence.
 pub fn sentence(text: &str) -> String {
@@ -460,6 +467,15 @@ mod tests {
         }
         assert_eq!(job.lines.len(), MAX_LINES);
         assert!(matches!(job.lines.last(), Some(Line::Step(t)) if t == "199"));
+    }
+
+    #[test]
+    fn arabic_reads_from_the_right() {
+        assert!(reads_right_to_left("احفظ هذه الرسالة PDF"));
+        assert!(reads_right_to_left("  1. שלום"));
+        assert!(!reads_right_to_left("PDF احفظ"));
+        assert!(!reads_right_to_left("এই চিঠিটা"));
+        assert!(!reads_right_to_left(""));
     }
 
     #[test]
