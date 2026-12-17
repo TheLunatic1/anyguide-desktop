@@ -34,6 +34,13 @@ allow = [
     "Unicode-3.0",
     # Mozilla's CA certificate list, as data (webpki-roots).
     "CDLA-Permissive-2.0",
+    # Permissive, like MIT without the notice (used by GPUI's dependencies).
+    "0BSD",
+]
+# MPL-2.0 is copyleft per file only: unchanged files used as a dependency
+# put no duty on AnyGuide's own code. Allowed for this crate only.
+exceptions = [
+    { allow = ["MPL-2.0"], crate = "option-ext" },
 ]
 unused-allowed-license = "allow"
 confidence-threshold = 0.8

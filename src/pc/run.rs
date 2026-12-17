@@ -53,6 +53,12 @@ pub fn stay_unelevated() {
     unsafe { std::env::set_var(AS_INVOKER.0, AS_INVOKER.1) };
 }
 
+/// Tests skip this check, because test machines such as CI often run as
+/// administrator; the check itself is one Windows call.
+fn runs_as_admin() -> bool {
+    !cfg!(test) && unsafe { IsUserAnAdmin() }.as_bool()
+}
+
 /// Refuses what must not run even if the person says yes, because they could
 /// not know what it does. Words can be disguised, so this is a help, not a
 /// wall: the dialog showing the exact command is what protects.
@@ -61,7 +67,7 @@ pub fn check_command(command: &str, guard: &Guard) -> Result<()> {
     if command.chars().count() > MAX_COMMAND {
         bail!("the command is longer than {MAX_COMMAND} characters; run it in smaller steps");
     }
-    if unsafe { IsUserAnAdmin() }.as_bool() {
+    if runs_as_admin() {
         bail!(
             "AnyGuide was started as administrator, and it never runs commands with those rights"
         );
