@@ -14,69 +14,48 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use anyhow::{Context, Result};
-use iced::futures::channel::mpsc::unbounded;
-use iced::futures::channel::oneshot;
-use iced::keyboard::{self, key};
-use iced::widget::operation;
-use iced::window::raw_window_handle::RawWindowHandle;
-use iced::{Event, Size, Subscription, Task, event, mouse, window};
+use anyhow::Result;
+use futures::StreamExt as _;
+use futures::channel::mpsc::unbounded;
+use gpui_kit::component::IndexPath;
+use gpui_kit::component::input::{InputEvent, InputState};
+use gpui_kit::component::select::{SelectEvent, SelectState};
+use gpui_kit::{
+    AnyWindowHandle, App as Gpui, AppContext as _, Bounds, Context, Entity, SharedString,
+    Subscription, TaskExt as _, TitlebarOptions, Window, WindowBackgroundAppearance, WindowBounds,
+    WindowKind, WindowOptions, px, size,
+};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use crate::act::Mode;
 use crate::brain::{self, Conversation};
 use crate::mcp::Session;
-use ai::{Ai, Model};
+use ai::Model;
 use desktop::Signal;
-use state::{Focus, Screen, Settings, State};
+use state::{Models, Screen, Settings, State};
 
-const SIZE: Size = Size::new(580.0, 690.0);
+/// The window's title, which other tools find it by.
+const TITLE: &str = "AnyGuide";
 
-#[derive(Clone)]
-enum Message {
-    // What the person does.
-    Show(Screen),
-    Goal(String),
-    Mode(Mode),
-    Start,
-    Stop,
-    PutAway,
-    Reply,
-    NewTask,
-    MoveStrip,
-    Ai(Ai),
-    Address(String),
-    Key(String),
-    RemoveKey,
-    Model(Model),
-    TypeModel,
-    FindModels,
-    Save,
-    // Keys that are not typed into a field.
-    Tab { back: bool },
-    Press,
-    Arrow(isize),
-    Escape,
-    Clicked,
-    // What happens elsewhere.
-    Heard(brain::Event),
-    Ended(Result<String, String>),
-    Models(u32, Result<Vec<String>, String>),
-    Destination(u32, brain::Destination),
-    Desktop(Signal),
-    Handle(window::Id, isize),
-    Focused(window::Id, bool),
-    CloseRequested(window::Id),
-}
-
-struct App {
+pub struct App {
     state: State,
-    main: Pane,
-    strip: Pane,
+    goal: Entity<InputState>,
+    address: Entity<InputState>,
+    key: Entity<InputState>,
+    model: Entity<InputState>,
+    /// The list of models, made again for each new list.
+    models: Option<(u32, Entity<SelectState<Vec<SharedString>>>)>,
+    main: isize,
+    strip: isize,
     /// Whether the main window is on screen and in use.
     shown: bool,
     focused: bool,
+    /// Values for the fields that changed outside them, set on the next draw.
+    refill: bool,
+    focus_goal: bool,
     talk: Arc<Mutex<Talk>>,
     stop: Arc<AtomicBool>,
+    _subscriptions: Vec<Subscription>,
 }
 
 /// One task with its replies. Only the thread doing the work ever locks it.
@@ -95,10 +74,16 @@ impl Talk {
     }
 }
 
-struct Pane {
-    id: window::Id,
-    /// The handle Windows uses, or 0 until the window exists.
-    handle: isize,
+/// What the thread doing the work says.
+enum Heard {
+    Event(brain::Event),
+    Ended(Result<String, String>),
+}
+
+/// The strip's window draws what the app knows about the job.
+pub struct Strip {
+    app: Entity<App>,
+    _watch: Subscription,
 }
 
 pub fn run() -> Result<()> {
@@ -106,260 +91,414 @@ pub fn run() -> Result<()> {
     if desktop::wake_running_copy() {
         return Ok(());
     }
-    iced::daemon(App::new, App::update, view::view)
-        .title("AnyGuide")
-        .style(|_, theme| look::window(theme))
-        .subscription(App::subscription)
-        .default_font(look::FONT)
-        .run()
-        .context("the window could not be opened")?;
+    gpui_kit::application()
+        .with_assets(gpui_kit::assets::Assets)
+        .run(|cx| {
+            gpui_kit::init(cx);
+            open(cx);
+        });
     desktop::remove_tray_icon();
     Ok(())
 }
 
+fn open(cx: &mut Gpui) {
+    let bounds = Bounds::centered(None, size(px(660.), px(560.)), cx);
+    let options = WindowOptions {
+        titlebar: Some(TitlebarOptions {
+            title: Some(TITLE.into()),
+            ..Default::default()
+        }),
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        window_min_size: Some(size(px(420.), px(320.))),
+        ..Default::default()
+    };
+    cx.spawn(async move |cx| {
+        let (main, app) = cx
+            .update(|cx| gpui_kit::open_window(options, cx, App::build))
+            .await?;
+        cx.update(|cx| watch_close(main, app.clone(), cx));
+        cx.update(|cx| {
+            let side = size(px(desktop::STRIP.0 as f32), px(desktop::STRIP.1 as f32));
+            let strip = WindowOptions {
+                titlebar: None,
+                // Placed by `desktop` when it is shown.
+                window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, side, cx))),
+                focus: false,
+                show: false,
+                kind: WindowKind::PopUp,
+                is_resizable: false,
+                is_minimizable: false,
+                window_background: WindowBackgroundAppearance::Opaque,
+                ..Default::default()
+            };
+            gpui_kit::open_window(strip, cx, move |window, cx| {
+                gpui_kit::component::Theme::sync_system_appearance(Some(window), cx);
+                let handle = handle_of(window);
+                app.update(cx, |app, _| {
+                    app.strip = handle;
+                    if app.state.working() {
+                        desktop::show_strip(app.strip, app.main);
+                    }
+                });
+                cx.new(|cx| Strip {
+                    _watch: cx.observe(&app, |_, _, cx| cx.notify()),
+                    app,
+                })
+            })
+        })
+        .await?;
+        anyhow::Ok(())
+    })
+    .detach_and_log_err(cx);
+}
+
+/// Closing the window hides it while the tray icon can bring it back.
+fn watch_close(main: AnyWindowHandle, app: Entity<App>, cx: &mut Gpui) {
+    let _ = main.update(cx, |_, window, cx| {
+        window.on_window_should_close(cx, move |_, cx| {
+            let tray = app.read(cx).state.tray;
+            if tray {
+                app.update(cx, |app, cx| app.hide(cx));
+            } else {
+                app.update(cx, |app, cx| app.quit(cx));
+            }
+            false
+        });
+    });
+}
+
+fn handle_of(window: &Window) -> isize {
+    match HasWindowHandle::window_handle(window).map(|h| h.as_raw()) {
+        Ok(RawWindowHandle::Win32(handle)) => handle.hwnd.get(),
+        _ => 0,
+    }
+}
+
 impl App {
-    fn new() -> (Self, Task<Message>) {
-        let icon = window::icon::from_rgba(look::mark(64), 64, 64).ok();
-        let (main, open_main) = window::open(window::Settings {
-            size: SIZE,
-            min_size: Some(Size::new(420.0, 320.0)),
-            position: window::Position::Centered,
-            exit_on_close_request: false,
-            icon: icon.clone(),
-            ..Default::default()
-        });
-        // Made now and kept hidden, so it appears at once when it is needed.
-        let (strip, open_strip) = window::open(window::Settings {
-            size: Size::new(desktop::STRIP.0 as f32, desktop::STRIP.1 as f32),
-            visible: false,
-            resizable: false,
-            decorations: false,
-            exit_on_close_request: false,
-            icon,
-            ..Default::default()
-        });
-        let (ai, local, cloud) = ai::load();
-        let state = State::new(welcomed(), Settings::new(ai, local, cloud));
-        let app = Self {
-            talk: Talk::new(state.mode),
-            state,
-            main: Pane::new(main),
-            strip: Pane::new(strip),
-            shown: true,
-            focused: false,
-            stop: Arc::default(),
+    fn build(window: &mut Window, cx: &mut Gpui) -> Entity<Self> {
+        gpui_kit::component::Theme::sync_system_appearance(Some(window), cx);
+        let main = handle_of(window);
+        cx.new(|cx| {
+            let (ai, local, cloud) = ai::load();
+            let state = State::new(welcomed(), Settings::new(ai, local, cloud));
+            let field = |hint: &str, window: &mut Window, cx: &mut Context<Self>| {
+                let hint = SharedString::from(hint.to_string());
+                cx.new(|cx| InputState::new(window, cx).placeholder(hint))
+            };
+            let goal = field("What do you want to do?", window, cx);
+            let address = field("http://127.0.0.1:11434/v1", window, cx);
+            let key = cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("Paste your key here")
+                    .masked(true)
+            });
+            let model = field("Leave empty to let AnyGuide choose", window, cx);
+            let subscriptions = vec![
+                cx.subscribe(&goal, Self::goal_changed),
+                cx.subscribe(&address, Self::address_changed),
+                cx.subscribe(&key, Self::key_changed),
+                cx.subscribe(&model, Self::model_changed),
+                cx.observe_window_appearance(window, |_, window, cx| {
+                    gpui_kit::component::Theme::sync_system_appearance(Some(window), cx);
+                }),
+                cx.observe_window_activation(window, |app: &mut Self, window, _| {
+                    app.focused = window.is_window_active();
+                }),
+            ];
+            listen_to_desktop(cx);
+            let mut state = state;
+            preview(&mut state);
+            Self {
+                talk: Talk::new(state.mode),
+                state,
+                goal,
+                address,
+                key,
+                model,
+                models: None,
+                main,
+                strip: 0,
+                shown: true,
+                focused: true,
+                refill: true,
+                focus_goal: true,
+                stop: Arc::default(),
+                _subscriptions: subscriptions,
+            }
+        })
+    }
+
+    fn goal_changed(&mut self, input: Entity<InputState>, e: &InputEvent, cx: &mut Context<Self>) {
+        match e {
+            InputEvent::Change => self.state.goal = input.read(cx).value().to_string(),
+            InputEvent::PressEnter { .. } => self.start(cx),
+            _ => return,
+        }
+        cx.notify();
+    }
+
+    fn address_changed(
+        &mut self,
+        input: Entity<InputState>,
+        e: &InputEvent,
+        cx: &mut Context<Self>,
+    ) {
+        match e {
+            InputEvent::Change => {
+                let settings = &mut self.state.settings;
+                settings
+                    .local
+                    .set_address(input.read(cx).value().to_string());
+                settings.forget_models();
+                settings.forget_destination();
+            }
+            InputEvent::PressEnter { .. } => self.find_models(cx),
+            _ => return,
+        }
+        cx.notify();
+    }
+
+    fn key_changed(&mut self, input: Entity<InputState>, e: &InputEvent, cx: &mut Context<Self>) {
+        match e {
+            InputEvent::Change => self.state.settings.key = input.read(cx).value().to_string(),
+            InputEvent::PressEnter { .. } => self.save(cx),
+            _ => return,
+        }
+        cx.notify();
+    }
+
+    fn model_changed(&mut self, input: Entity<InputState>, e: &InputEvent, cx: &mut Context<Self>) {
+        match e {
+            InputEvent::Change => {
+                let name = input.read(cx).value().to_string();
+                self.state.settings.choice_mut().model = Model(name);
+                self.find_destination(cx);
+            }
+            InputEvent::PressEnter { .. } => self.save(cx),
+            _ => return,
+        }
+        cx.notify();
+    }
+
+    fn model_picked(
+        &mut self,
+        _: Entity<SelectState<Vec<SharedString>>>,
+        e: &SelectEvent<Vec<SharedString>>,
+        cx: &mut Context<Self>,
+    ) {
+        let SelectEvent::Confirm(Some(name)) = e else {
+            return;
         };
-        let windows = [open_main, open_strip].map(|opening| opening.then(handle_of));
-        let tasks = Task::batch(windows).chain(operation::focus(view::GOAL));
-        (app, tasks)
-    }
-
-    fn update(&mut self, message: Message) -> Task<Message> {
-        let state = &mut self.state;
-        match message {
-            Message::Show(screen) => return self.go_to(screen),
-            Message::Goal(text) => {
-                state.goal = text;
-                state.focus = Some(Focus::Goal);
-            }
-            Message::Mode(mode) => state.mode = mode,
-            Message::Start => {
-                if state.start() {
-                    return self.begin();
-                }
-                return match state.screen {
-                    Screen::Settings => self.find_models(),
-                    _ => operation::focus(view::GOAL),
-                };
-            }
-            Message::Stop => {
-                self.stop.store(true, Ordering::Relaxed);
-                if let Some(job) = &mut state.job {
-                    job.stop();
-                }
-            }
-            Message::PutAway => {
-                state.clear_job();
-                desktop::hide_strip(self.strip.handle);
-            }
-            Message::Reply => return self.open(),
-            Message::NewTask => {
-                state.new_task();
-                self.talk = Talk::new(state.mode);
-                return self.open();
-            }
-            Message::MoveStrip => return window::drag(self.strip.id),
-            Message::Ai(ai) => {
-                state.settings.ai = ai;
-                state.settings.note = None;
-                state.settings.key.clear();
-                return self.find_models();
-            }
-            Message::Address(text) => {
-                state.settings.local.set_address(text);
-                state.settings.forget_models();
-                state.settings.forget_destination();
-                state.focus = Some(Focus::Address);
-            }
-            Message::Key(text) => {
-                state.settings.key = text;
-                state.focus = Some(Focus::Key);
-            }
-            Message::RemoveKey => {
-                let settings = &mut state.settings;
-                match ai::save_key(settings.ai, settings.choice(), "") {
-                    Ok(()) => {
-                        settings.choice_mut().key_saved = false;
-                        settings.ready = false;
-                        settings.note = Some("Your key was removed from this PC.".into());
-                        settings.forget_models();
-                    }
-                    Err(error) => settings.note = Some(state::sentence(&error)),
-                }
-                state.focus = None;
-            }
-            Message::Model(model) => {
-                if !state.settings.picking() {
-                    state.focus = Some(Focus::Model);
-                }
-                state.settings.choice_mut().model = model;
-                return self.find_destination();
-            }
-            Message::TypeModel => {
-                state.settings.typing_model = true;
-                state.focus = Some(Focus::Model);
-                return operation::focus(view::MODEL);
-            }
-            Message::FindModels => return self.find_models(),
-            Message::Save => return self.save(),
-            Message::Tab { back } => {
-                let field = state.move_focus(back).and_then(view::field_of);
-                // Naming no field takes the cursor out of all of them.
-                return operation::focus(field.unwrap_or("none"));
-            }
-            Message::Press => {
-                let pressed = state.focus.and_then(|f| press(f, state.settings.picking()));
-                return pressed.map_or(Task::none(), |message| self.update(message));
-            }
-            Message::Arrow(by) => {
-                if state.focus == Some(Focus::ModelList) {
-                    state.settings.step_model(by);
-                    return self.find_destination();
-                }
-            }
-            Message::Escape => match state.screen {
-                Screen::Settings => return self.go_to(Screen::Home),
-                Screen::Home if state.tray || state.hotkey.is_some() => return self.hide(),
-                _ => {}
-            },
-            Message::Clicked => state.focus = None,
-            Message::Heard(event) => {
-                if let Some(job) = &mut state.job {
-                    job.hear(event);
-                }
-            }
-            Message::Ended(result) => {
-                if let Some(job) = &mut state.job {
-                    job.finish(result);
-                }
-            }
-            Message::Models(lookup, result) => state.settings.found_models(lookup, result),
-            Message::Destination(check, found) => state.settings.found_destination(check, found),
-            Message::Desktop(signal) => return self.signal(signal),
-            Message::Handle(id, handle) => {
-                for pane in [&mut self.main, &mut self.strip] {
-                    if pane.id == id {
-                        pane.handle = handle;
-                    }
-                }
-            }
-            Message::Focused(id, focused) => {
-                if id == self.main.id {
-                    self.focused = focused;
-                }
-            }
-            Message::CloseRequested(id) => {
-                if id != self.main.id {
-                    return Task::none();
-                }
-                return if state.tray {
-                    self.hide()
-                } else {
-                    iced::exit()
-                };
-            }
-        }
-        Task::none()
-    }
-
-    fn signal(&mut self, signal: Signal) -> Task<Message> {
-        match signal {
-            Signal::Ready { hotkey, tray } => {
-                self.state.hotkey = hotkey;
-                self.state.tray = tray;
-                Task::none()
-            }
-            // The strip has no focus, so this is how the keyboard stops a job.
-            Signal::Hotkey if self.state.working() => self.update(Message::Stop),
-            Signal::Hotkey if self.shown && self.focused => self.hide(),
-            Signal::Hotkey | Signal::Open => self.open(),
-            Signal::Quit => {
-                self.stop.store(true, Ordering::Relaxed);
-                iced::exit()
-            }
+        let Models::Found(list) = &self.state.settings.models else {
+            return;
+        };
+        let model = list
+            .iter()
+            .find(|m| m.to_string() == name.as_ref())
+            .cloned();
+        if let Some(model) = model {
+            self.state.settings.choice_mut().model = model;
+            self.find_destination(cx);
+            cx.notify();
         }
     }
 
-    /// Shows the main window, or the strip while a job is running.
-    fn open(&mut self) -> Task<Message> {
-        if self.state.working() {
-            desktop::show_strip(self.strip.handle, self.main.handle);
-            return Task::none();
+    /// Fills in the fields and the list from the state. Needs the window, so
+    /// it happens while drawing.
+    pub(super) fn before_drawing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.refill) {
+            let s = &self.state;
+            let values = [
+                (&self.goal, s.goal.clone()),
+                (&self.address, s.settings.local.address.clone()),
+                (&self.key, s.settings.key.clone()),
+                (&self.model, s.settings.choice().model.0.clone()),
+            ];
+            for (input, value) in values {
+                if input.read(cx).value().as_ref() != value {
+                    input.update(cx, |input, cx| input.set_value(value, window, cx));
+                }
+            }
         }
-        self.state.clear_job();
-        desktop::hide_strip(self.strip.handle);
-        self.shown = true;
-        let (id, handle) = (self.main.id, self.main.handle);
-        Task::batch([
-            window::set_mode(id, window::Mode::Windowed),
-            window::minimize(id, false),
-            window::run(id, move |_| desktop::focus(handle)).discard(),
-            operation::focus(view::GOAL),
-        ])
+        if std::mem::take(&mut self.focus_goal) && self.state.screen == Screen::Home {
+            self.goal.update(cx, |input, cx| input.focus(window, cx));
+        }
+        let settings = &self.state.settings;
+        match &settings.models {
+            Models::Found(list) if self.models.as_ref().is_none_or(|m| m.0 != settings.lookup) => {
+                let names: Vec<SharedString> = list.iter().map(|m| m.to_string().into()).collect();
+                let chosen = list.iter().position(|m| *m == settings.choice().model);
+                let lookup = settings.lookup;
+                let select =
+                    cx.new(|cx| SelectState::new(names, chosen.map(IndexPath::new), window, cx));
+                self._subscriptions
+                    .push(cx.subscribe(&select, Self::model_picked));
+                self.models = Some((lookup, select));
+            }
+            Models::Found(_) => {}
+            _ => self.models = None,
+        }
     }
 
-    fn hide(&mut self) -> Task<Message> {
-        self.shown = false;
-        window::set_mode(self.main.id, window::Mode::Hidden)
-    }
-
-    fn go_to(&mut self, screen: Screen) -> Task<Message> {
+    pub(super) fn show(&mut self, screen: Screen, cx: &mut Context<Self>) {
         if self.state.screen == Screen::Welcome {
             remember_welcome();
         }
         self.state.screen = screen;
-        self.state.focus = None;
         self.state.settings.note = None;
         // Typed but not saved, so it is not kept.
         self.state.settings.key.clear();
+        self.refill = true;
         match screen {
-            Screen::Settings if self.state.job.is_some() => {
-                Task::batch([self.open(), self.find_models()])
+            Screen::Settings => {
+                if self.state.job.is_some() {
+                    self.open(cx);
+                }
+                self.find_models(cx);
             }
-            Screen::Settings => self.find_models(),
-            _ => operation::focus(view::GOAL),
+            _ => self.focus_goal = true,
+        }
+        cx.notify();
+    }
+
+    pub(super) fn set_mode(&mut self, mode: Mode, cx: &mut Context<Self>) {
+        self.state.mode = mode;
+        self.focus_goal = true;
+        cx.notify();
+    }
+
+    pub(super) fn step_mode(&mut self, by: isize, cx: &mut Context<Self>) {
+        self.state.step_mode(by);
+        cx.notify();
+    }
+
+    pub(super) fn start(&mut self, cx: &mut Context<Self>) {
+        if self.state.start() {
+            self.begin(cx);
+        } else if self.state.screen == Screen::Settings {
+            self.find_models(cx);
+        } else {
+            self.focus_goal = true;
+        }
+        cx.notify();
+    }
+
+    pub(super) fn stop(&mut self, cx: &mut Context<Self>) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(job) = &mut self.state.job {
+            job.stop();
+        }
+        cx.notify();
+    }
+
+    pub(super) fn put_away(&mut self, cx: &mut Context<Self>) {
+        self.state.clear_job();
+        self.refill = true;
+        desktop::hide_strip(self.strip);
+        cx.notify();
+    }
+
+    pub(super) fn new_task(&mut self, cx: &mut Context<Self>) {
+        self.state.new_task();
+        self.talk = Talk::new(self.state.mode);
+        self.open(cx);
+    }
+
+    pub(super) fn choose_ai(&mut self, ai: ai::Ai, cx: &mut Context<Self>) {
+        let settings = &mut self.state.settings;
+        settings.ai = ai;
+        settings.note = None;
+        settings.key.clear();
+        self.refill = true;
+        self.find_models(cx);
+        cx.notify();
+    }
+
+    pub(super) fn remove_key(&mut self, cx: &mut Context<Self>) {
+        let settings = &mut self.state.settings;
+        match ai::save_key(settings.ai, settings.choice(), "") {
+            Ok(()) => {
+                settings.choice_mut().key_saved = false;
+                settings.ready = false;
+                settings.note = Some("Your key was removed from this PC.".into());
+                settings.forget_models();
+            }
+            Err(error) => settings.note = Some(state::sentence(&error)),
+        }
+        cx.notify();
+    }
+
+    pub(super) fn type_model(&mut self, cx: &mut Context<Self>) {
+        self.state.settings.typing_model = true;
+        self.refill = true;
+        cx.notify();
+    }
+
+    pub(super) fn escape(&mut self, cx: &mut Context<Self>) {
+        match self.state.screen {
+            Screen::Settings => self.show(Screen::Home, cx),
+            Screen::Home if self.state.tray || self.state.hotkey.is_some() => self.hide(cx),
+            _ => {}
         }
     }
 
+    /// Moves the strip with the mouse, like a title bar.
+    pub(super) fn drag_strip(&self) {
+        desktop::drag(self.strip);
+    }
+
+    fn signal(&mut self, signal: Signal, cx: &mut Context<Self>) {
+        match signal {
+            Signal::Ready { hotkey, tray } => {
+                self.state.hotkey = hotkey;
+                self.state.tray = tray;
+                cx.notify();
+            }
+            // The strip has no focus, so this is how the keyboard stops a job.
+            Signal::Hotkey if self.state.working() => self.stop(cx),
+            Signal::Hotkey if self.shown && self.focused => self.hide(cx),
+            Signal::Hotkey | Signal::Open => self.open(cx),
+            Signal::Quit => self.quit(cx),
+        }
+    }
+
+    fn quit(&mut self, cx: &mut Context<Self>) {
+        self.stop.store(true, Ordering::Relaxed);
+        desktop::remove_tray_icon();
+        cx.quit();
+    }
+
+    /// Shows the main window, or the strip while a job is running.
+    pub(super) fn open(&mut self, cx: &mut Context<Self>) {
+        if self.state.working() {
+            desktop::show_strip(self.strip, self.main);
+            return;
+        }
+        self.state.clear_job();
+        desktop::hide_strip(self.strip);
+        self.shown = true;
+        self.refill = true;
+        self.focus_goal = true;
+        desktop::show(self.main, true);
+        desktop::focus(self.main);
+        cx.notify();
+    }
+
+    fn hide(&mut self, cx: &mut Context<Self>) {
+        self.shown = false;
+        desktop::show(self.main, false);
+        cx.notify();
+    }
+
     /// Hides the window and works on its own thread, so nothing here waits.
-    fn begin(&mut self) -> Task<Message> {
+    fn begin(&mut self, cx: &mut Context<Self>) {
         let Some(job) = &self.state.job else {
-            return Task::none();
+            return;
         };
         // A new flag each time, so an old job can never be restarted.
         self.stop = Arc::default();
         let (goal, mode, stop) = (job.goal.clone(), self.state.mode, self.stop.clone());
-        let (sender, receiver) = unbounded();
+        let (sender, mut receiver) = unbounded();
         let talk = self.talk.clone();
         std::thread::spawn(move || {
             let mut talk = talk.lock().unwrap_or_else(PoisonError::into_inner);
@@ -371,138 +510,133 @@ impl App {
                 session,
             } = &mut *talk;
             let result = conversation.run(&goal, session, &stop, &mut |event| {
-                let _ = sender.unbounded_send(Message::Heard(event));
+                let _ = sender.unbounded_send(Heard::Event(event));
             });
             let result = result.map_err(|e| format!("{e:#}"));
-            let _ = sender.unbounded_send(Message::Ended(result));
+            let _ = sender.unbounded_send(Heard::Ended(result));
         });
-        desktop::show_strip(self.strip.handle, self.main.handle);
-        // Only counts if the thread ended without an answer.
-        let lost = Message::Ended(Err("AnyGuide stopped unexpectedly".into()));
-        Task::batch([self.hide(), Task::stream(receiver).chain(Task::done(lost))])
+        cx.spawn(async move |this, cx| {
+            while let Some(heard) = receiver.next().await {
+                if this.update(cx, |app, cx| app.hear(heard, cx)).is_err() {
+                    return;
+                }
+            }
+            // Only counts if the thread ended without an answer.
+            let lost = Heard::Ended(Err("AnyGuide stopped unexpectedly".into()));
+            let _ = this.update(cx, |app, cx| app.hear(lost, cx));
+        })
+        .detach();
+        desktop::show_strip(self.strip, self.main);
+        self.hide(cx);
+    }
+
+    fn hear(&mut self, heard: Heard, cx: &mut Context<Self>) {
+        if let Some(job) = &mut self.state.job {
+            match heard {
+                Heard::Event(event) => job.hear(event),
+                Heard::Ended(result) => job.finish(result),
+            }
+        }
+        cx.notify();
     }
 
     /// Finds out whether what is read leaves this PC.
-    fn find_destination(&mut self) -> Task<Message> {
+    fn find_destination(&mut self, cx: &mut Context<Self>) {
         let settings = &mut self.state.settings;
         let check = settings.forget_destination();
         let (ai, choice) = (settings.ai, settings.choice().clone());
-        let (sender, receiver) = oneshot::channel();
-        std::thread::spawn(move || sender.send(ai::destination(ai, &choice)));
-        Task::perform(receiver, move |found| {
-            Message::Destination(check, found.unwrap_or(brain::Destination::Unknown))
+        let asking = cx
+            .background_executor()
+            .spawn(async move { ai::destination(ai, &choice) });
+        cx.spawn(async move |this, cx| {
+            let found = asking.await;
+            let _ = this.update(cx, |app, cx| {
+                app.state.settings.found_destination(check, found);
+                cx.notify();
+            });
         })
+        .detach();
     }
 
-    fn find_models(&mut self) -> Task<Message> {
-        Task::batch([self.find_destination(), self.find_model_list()])
-    }
-
-    fn find_model_list(&mut self) -> Task<Message> {
+    pub(super) fn find_models(&mut self, cx: &mut Context<Self>) {
+        self.find_destination(cx);
         let settings = &mut self.state.settings;
         settings.typing_model = false;
         let Some(lookup) = settings.look_up_models() else {
-            return Task::none();
+            return;
         };
         let (ai, choice) = (settings.ai, settings.choice().clone());
-        let (sender, receiver) = oneshot::channel();
-        std::thread::spawn(move || sender.send(ai::models(ai, &choice)));
-        Task::perform(receiver, move |result| {
-            let failed = || Err("the list could not be read".into());
-            Message::Models(lookup, result.unwrap_or_else(|_| failed()))
+        let asking = cx
+            .background_executor()
+            .spawn(async move { ai::models(ai, &choice) });
+        cx.spawn(async move |this, cx| {
+            let result = asking.await;
+            let _ = this.update(cx, |app, cx| {
+                app.state.settings.found_models(lookup, result);
+                cx.notify();
+            });
         })
+        .detach();
+        cx.notify();
     }
 
-    fn save(&mut self) -> Task<Message> {
+    pub(super) fn save(&mut self, cx: &mut Context<Self>) {
+        cx.notify();
         let settings = &mut self.state.settings;
         settings.note = None;
         let key = std::mem::take(&mut settings.key);
+        self.refill = true;
         if settings.takes_key() && !key.trim().is_empty() {
             if let Err(error) = ai::save_key(settings.ai, settings.choice(), &key) {
                 settings.note = Some(state::sentence(&error));
-                return Task::none();
+                return;
             }
             settings.choice_mut().key_saved = true;
         }
         if let Some(missing) = settings.missing() {
             settings.note = Some(missing.into());
-            return Task::none();
+            return;
         }
         if let Err(error) = ai::save(settings.ai, settings.choice()) {
             settings.note = Some(state::sentence(&error));
-            return Task::none();
+            return;
         }
         settings.ready = true;
-        self.go_to(Screen::Home)
-    }
-
-    fn subscription(&self) -> Subscription<Message> {
-        Subscription::batch([
-            Subscription::run(desktop::signals).map(Message::Desktop),
-            window::close_requests().map(Message::CloseRequested),
-            event::listen_with(listen),
-        ])
+        self.show(Screen::Home, cx);
     }
 }
 
-impl Pane {
-    fn new(id: window::Id) -> Self {
-        Self { id, handle: 0 }
+/// Debug builds can show the strip with made-up steps, to look at it
+/// without asking an AI for anything.
+#[cfg(debug_assertions)]
+fn preview(state: &mut State) {
+    let Some(goal) = std::env::var_os("ANYGUIDE_PREVIEW_STRIP") else {
+        return;
+    };
+    let mut job = state::Job::new(&goal.to_string_lossy());
+    for line in ["আপনার চিঠি খোলা হয়েছে", "فُتحت رسالتك", "Clicked File"]
+    {
+        job.hear(brain::Event::Step(line.into()));
     }
+    job.hear(brain::Event::Step(
+        "\"Export as PDF\"-এ ক্লিক করুন · انقر على".into(),
+    ));
+    state.job = Some(job);
 }
 
-fn handle_of(id: window::Id) -> Task<Message> {
-    window::run(id, |window| {
-        match window.window_handle().map(|h| h.as_raw()) {
-            Ok(RawWindowHandle::Win32(handle)) => handle.hwnd.get(),
-            _ => 0,
+#[cfg(not(debug_assertions))]
+fn preview(_: &mut State) {}
+
+fn listen_to_desktop(cx: &mut Context<App>) {
+    let mut signals = desktop::signals();
+    cx.spawn(async move |this, cx| {
+        while let Some(signal) = signals.next().await {
+            if this.update(cx, |app, cx| app.signal(signal, cx)).is_err() {
+                return;
+            }
         }
     })
-    .map(move |handle| Message::Handle(id, handle))
-}
-
-/// The same as clicking what the keyboard is on.
-fn press(focus: Focus, picking: bool) -> Option<Message> {
-    Some(match focus {
-        Focus::Mode(mode) => Message::Mode(mode),
-        Focus::Start => Message::Start,
-        Focus::NewTask => Message::NewTask,
-        // Nothing works without an AI, so the welcome leads there too.
-        Focus::Continue | Focus::OpenSettings => Message::Show(Screen::Settings),
-        Focus::Ai(ai) => Message::Ai(ai),
-        Focus::RemoveKey => Message::RemoveKey,
-        Focus::SwapModelEntry if picking => Message::TypeModel,
-        Focus::SwapModelEntry => Message::FindModels,
-        Focus::Save => Message::Save,
-        Focus::Back => Message::Show(Screen::Home),
-        Focus::Goal | Focus::Address | Focus::Key | Focus::Model | Focus::ModelList => {
-            return None;
-        }
-    })
-}
-
-fn listen(event: Event, status: event::Status, id: window::Id) -> Option<Message> {
-    let unused = status == event::Status::Ignored;
-    match event {
-        Event::Window(window::Event::Focused) => Some(Message::Focused(id, true)),
-        Event::Window(window::Event::Unfocused) => Some(Message::Focused(id, false)),
-        Event::Mouse(mouse::Event::ButtonPressed(_)) => Some(Message::Clicked),
-        Event::Keyboard(keyboard::Event::KeyPressed {
-            key: keyboard::Key::Named(key),
-            modifiers,
-            ..
-        }) => match key {
-            key::Named::Tab => Some(Message::Tab {
-                back: modifiers.shift(),
-            }),
-            key::Named::Escape => Some(Message::Escape),
-            key::Named::Enter | key::Named::Space if unused => Some(Message::Press),
-            key::Named::ArrowDown if unused => Some(Message::Arrow(1)),
-            key::Named::ArrowUp if unused => Some(Message::Arrow(-1)),
-            _ => None,
-        },
-        _ => None,
-    }
+    .detach();
 }
 
 /// An empty file that says the welcome was read.

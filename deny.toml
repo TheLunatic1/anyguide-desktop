@@ -11,8 +11,7 @@ targets = ["x86_64-pc-windows-msvc"]
 
 [advisories]
 # Known vulnerabilities fail for every crate. "Unmaintained" fails only for
-# crates AnyGuide uses directly. ttf-parser, which Iced needs, is one that only
-# Iced can replace.
+# crates AnyGuide uses directly.
 unmaintained = "workspace"
 yanked = "warn"
 ignore = []
@@ -40,7 +39,7 @@ unused-allowed-license = "allow"
 confidence-threshold = 0.8
 
 [bans]
-# Two versions of one crate are normal with Iced. Report them, do not fail.
+# Two versions of one crate are normal with GPUI. Report them, do not fail.
 multiple-versions = "warn"
 # A plain `cargo build` must not need OpenSSL, CMake or NASM.
 deny = [
