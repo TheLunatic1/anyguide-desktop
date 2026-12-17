@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 620 160" width="620" height="160">
+  <rect x="16" y="16" width="128" height="128" rx="30.5" fill="#FFB400"/>
+  <circle cx="80" cy="80" r="42" fill="#1B1D21"/>
+  <circle cx="80" cy="80" r="28" fill="#FFB400"/>
+  <circle cx="80" cy="80" r="13" fill="#1B1D21"/>
+  <text x="172" y="106" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="76" font-weight="700" fill="#FFB400" letter-spacing="-1">AnyGuide</text>
+</svg>

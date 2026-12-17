@@ -46,23 +46,6 @@ pub fn hsla(color: u32) -> Hsla {
     rgb(color).into()
 }
 
-/// The app's mark, a ring around a dot, as RGBA pixels.
-pub fn mark(side: u32) -> Vec<u8> {
-    let size = side as f32;
-    let middle = (size - 1.0) / 2.0;
-    let mut pixels = Vec::with_capacity((side * side * 4) as usize);
-    for i in 0..side * side {
-        let (x, y) = ((i % side) as f32 - middle, (i / side) as f32 - middle);
-        let from_middle = x.hypot(y);
-        // How far inside a shape this pixel is, so edges come out smooth.
-        let inside = |edge: f32| (edge - from_middle + 0.5).clamp(0.0, 1.0);
-        let ring = inside(size * 0.48) - inside(size * 0.33);
-        let alpha = ring.max(inside(size * 0.16));
-        pixels.extend([0xFF, 0xB4, 0x00, (alpha * 255.0) as u8]);
-    }
-    pixels
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -93,13 +76,5 @@ mod tests {
                 assert!(contrast(c.soft, back) >= 4.5);
             }
         }
-    }
-
-    #[test]
-    fn the_mark_is_clear_at_the_corners_and_solid_in_the_middle() {
-        let pixels = mark(32);
-        assert_eq!(pixels.len(), 32 * 32 * 4);
-        assert_eq!(pixels[3], 0);
-        assert_eq!(pixels[(16 * 32 + 16) * 4 + 3], 255);
     }
 }
