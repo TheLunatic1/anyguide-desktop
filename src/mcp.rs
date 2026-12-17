@@ -13,7 +13,7 @@ use crate::act::{self, Action, Direction, Mode, Stop};
 use crate::input::Keys;
 use crate::overlay::Outcome;
 use crate::store::Store;
-use crate::ui::{self, Control, Found, Ui};
+use crate::ui::{self, Control, Found, Show, Ui};
 use crate::{launch, search};
 
 const PROTOCOLS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
@@ -62,6 +62,12 @@ impl Session {
 
     pub fn mode(&self) -> Mode {
         self.mode
+    }
+
+    /// For when the person picks another mode. Use this instead of a new
+    /// session, which would forget that they pressed Stop.
+    pub fn set_mode(&mut self, mode: Mode) {
+        self.mode = mode;
     }
 
     /// Makes this flag work like Esc, for as long as it is set. Whoever sets it
@@ -231,7 +237,9 @@ pub fn tools(mode: Mode) -> Value {
             "name": "read_window",
             "description": "Read the controls visible in a window now. Give a query to get only \
                             the matching ones, best first. \"group\" names what a control is \
-                            inside of, and \"note\" warns when text was read from a picture.",
+                            inside of, and \"note\" warns when text was read from a picture. \
+                            A window that is minimized, or shows too little, is brought to \
+                            the front.",
             "inputSchema": {
                 "type": "object",
                 "properties": { "window": window, "query": { "type": "string" } },
@@ -241,7 +249,8 @@ pub fn tools(mode: Mode) -> Value {
         {
             "name": "wait_for",
             "description": "Wait until a control appears, for example after opening an app or \
-                            pressing a button. Returns the matching controls.",
+                            pressing a button. Returns the matching controls. Only looks: \
+                            a minimized window is left alone and has nothing to find.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -371,7 +380,7 @@ fn read_window(window: &str, query: Option<&str>) -> Result<String> {
     let ui = Ui::new()?;
     let window = ui.find_window(window)?;
     let query = query.filter(|q| search::score(q, q) > 0);
-    let contents = ui.read(&window, query)?;
+    let contents = ui.read(&window, query, Show::IfNeeded)?;
     let mut found = contents.found;
     Store::open()?.save(&window.app(), &ui::for_map(&window, &found))?;
     if let Some(query) = query {
@@ -480,6 +489,32 @@ mod tests {
             assert!(refusal.contains("teach mode"), "{name}: {refusal}");
         }
         assert!(session.mode == Mode::Teach);
+    }
+
+    #[test]
+    fn only_tools_that_change_nothing_are_marked_read_only() {
+        let tools = tools(Mode::Do);
+        let read_only = |name: &str| {
+            let tool = tools.as_array().unwrap().iter().find(|t| t["name"] == name);
+            tool.unwrap()["annotations"]["readOnlyHint"] == true
+        };
+        assert!(read_only("list_windows") && read_only("wait_for"));
+        // These can bring a window to the front.
+        assert!(!read_only("read_window") && !read_only("show_step"));
+        for acting in ["open_app", "press", "type_text", "press_keys", "scroll"] {
+            assert!(!read_only(acting), "{acting}");
+        }
+    }
+
+    #[test]
+    fn another_mode_does_not_forget_a_stop() {
+        let mut session = Session::new(Mode::Do);
+        session.note(Outcome::Dismissed);
+        session.set_mode(Mode::Help);
+        session.set_mode(Mode::Do);
+        session.stop_when(Arc::default());
+        assert_eq!(session.mode(), Mode::Do);
+        assert!(session.stop.permit(false, || false).is_err());
     }
 
     #[test]

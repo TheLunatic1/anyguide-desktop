@@ -358,9 +358,8 @@ impl App {
         let talk = self.talk.clone();
         std::thread::spawn(move || {
             let mut talk = talk.lock().unwrap_or_else(PoisonError::into_inner);
-            if talk.session.mode() != mode {
-                talk.session = Session::new(mode);
-            }
+            // Not a new session: that would forget that Stop was pressed.
+            talk.session.set_mode(mode);
             talk.session.stop_when(stop.clone());
             let Talk {
                 conversation,

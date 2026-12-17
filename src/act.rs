@@ -192,7 +192,11 @@ pub fn check_target(control: &Control, action: Action) -> Result<()> {
 pub struct Stop {
     /// The Stop button, if there is one. Whoever owns it also clears it.
     button: Option<Arc<AtomicBool>>,
-    /// Set by a stop. The next action must be approved, and only a yes clears it.
+    /// Set by a stop. The next action must be approved, and only the person's
+    /// yes clears it. A new task or another mode does not: from here it cannot
+    /// be told whether the person started that or something else did, and one
+    /// question too many costs less than one too few. It lasts as long as the
+    /// `Stop` does, so whoever holds one must keep it instead of making a new one.
     ask_next: bool,
 }
 
@@ -314,19 +318,25 @@ fn press(window: HWND, element: &UIElement, way: Way) -> Result<()> {
     done.context("the control did not respond")
 }
 
-/// Whether typing here would replace something. If that cannot be read, yes.
+/// Whether typing here would replace something.
 pub fn holds_text(element: &UIElement) -> bool {
-    if let Ok(value) = element
+    let value = element
         .get_pattern::<UIValuePattern>()
-        .and_then(|p| p.get_value())
-    {
-        return !value.is_empty();
-    }
+        .and_then(|p| p.get_value());
     let text = element
         .get_pattern::<UITextPattern>()
         .and_then(|p| p.get_document_range())
         .and_then(|range| range.get_text(1));
-    text.map_or(true, |text| !text.is_empty())
+    may_hold_text(value.ok().as_deref(), text.ok().as_deref())
+}
+
+/// A field can say what it holds in two ways, and some answer only one of
+/// them truthfully. Empty only if nothing says otherwise and at least one
+/// could be read.
+fn may_hold_text(value: Option<&str>, text: Option<&str>) -> bool {
+    let known = value.is_some() || text.is_some();
+    let filled = |answer: Option<&str>| answer.is_some_and(|a| !a.is_empty());
+    !known || filled(value) || filled(text)
 }
 
 /// Replaces what is in the field.
@@ -518,6 +528,18 @@ mod tests {
         assert!(check_target(&control(TEXT, "Name"), Action::Type("x")).is_err());
         assert!(check_target(&control(TEXT, "Name"), Action::Press).is_ok());
         assert!(check_target(&control("Edit", "Name"), Action::Type("x")).is_ok());
+    }
+
+    #[test]
+    fn a_field_is_empty_only_if_nothing_says_otherwise() {
+        assert!(!may_hold_text(Some(""), Some("")));
+        assert!(!may_hold_text(Some(""), None));
+        assert!(!may_hold_text(None, Some("")));
+        // Rich text fields often report an empty value.
+        assert!(may_hold_text(Some(""), Some("d")));
+        assert!(may_hold_text(Some("draft"), Some("")));
+        assert!(may_hold_text(Some("draft"), None));
+        assert!(may_hold_text(None, None));
     }
 
     #[test]
