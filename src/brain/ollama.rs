@@ -64,6 +64,18 @@ impl Found {
     }
 }
 
+/// Models that Ollama passes on to its own online service are named like this.
+pub fn has_online_name(model: &str) -> bool {
+    model.to_lowercase().ends_with("cloud")
+}
+
+/// A copy of an online model can have any name, but Ollama says where it runs.
+pub fn runs_online(details: &Value) -> bool {
+    details["remote_host"]
+        .as_str()
+        .is_some_and(|host| !host.is_empty())
+}
+
 /// Older versions do not say, and then it is worth trying.
 pub fn can_use_tools(details: &Value) -> bool {
     let list = details["capabilities"].as_array();

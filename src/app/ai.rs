@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use crate::brain;
+use crate::brain::{self, Destination};
 use crate::config::{self, Config, Provider};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -44,13 +44,19 @@ impl Ai {
 impl Choice {
     pub fn new(config: Config) -> Self {
         Self {
+            key_saved: config::has_api_key(&config),
             model: Model(config.model),
             address: config.base_url,
-            key_saved: config::has_api_key(config.provider),
         }
     }
 
-    /// Whether what is read from the screen stays on this PC.
+    /// A key belongs to one server, so another address may not have one.
+    pub fn set_address(&mut self, address: String) {
+        self.address = address;
+        self.key_saved = config::has_api_key(&self.config(Ai::Local));
+    }
+
+    /// Whether the server is on this PC. The model may still run elsewhere.
     pub fn stays_here(&self) -> bool {
         let address = self.address.trim().to_lowercase();
         let rest = address
@@ -94,9 +100,14 @@ pub fn save(ai: Ai, choice: &Choice) -> Result<(), String> {
     choice.config(ai).save().map_err(|e| format!("{e:#}"))
 }
 
-/// An empty key removes the saved one.
-pub fn save_key(ai: Ai, key: &str) -> Result<(), String> {
-    config::set_api_key(ai.provider(), key).map_err(|e| format!("{e:#}"))
+/// Saves the key for the chosen server only. An empty key removes it.
+pub fn save_key(ai: Ai, choice: &Choice, key: &str) -> Result<(), String> {
+    config::set_api_key(&choice.config(ai), key).map_err(|e| format!("{e:#}"))
+}
+
+/// Asks the server, which can be slow. Never call it on the window's thread.
+pub fn destination(ai: Ai, choice: &Choice) -> Destination {
+    brain::destination(&choice.config(ai))
 }
 
 /// Asks the server, which can be slow. Never call it on the window's thread.

@@ -230,16 +230,23 @@ fn serve_with(ollama: Option<Value>, replies: Vec<(u16, Value)>) -> (String, Req
                 }
             } else if head.contains("/api/show") {
                 let name = body["model"].as_str().unwrap();
-                (200, ollama.as_ref().unwrap()["show"][name].clone())
+                match &ollama.as_ref().unwrap()["show"][name] {
+                    Value::Null => (404, json!({ "error": "model not found" })),
+                    details => (200, details.clone()),
+                }
             } else {
                 sender.send((head.to_lowercase(), body)).unwrap();
                 let nothing = (500, json!({ "error": "no more replies" }));
                 replies.next().unwrap_or(nothing)
             };
+            let location = match reply["location"].as_str() {
+                Some(url) => format!("location: {url}\r\n"),
+                None => String::new(),
+            };
             let reply = reply.to_string();
             let length = reply.len();
             let head = format!(
-                "HTTP/1.1 {status} Test\r\nretry-after: 0\r\nconnection: close\r\n\
+                "HTTP/1.1 {status} Test\r\nretry-after: 0\r\nconnection: close\r\n{location}\
                  content-length: {length}\r\n\r\n"
             );
             let stream = stream.get_mut();
@@ -781,4 +788,91 @@ fn says_which_models_can_use_tools() {
     let (base, _requests) = serve_with(Some(server()), vec![list(&["small"])]);
     let error = Talk::new(Provider::OpenAiCompatible, &base, "").say("Hello");
     assert!(error.unwrap_err().to_string().contains("ollama pull"));
+}
+
+fn at(base: &str, model: &str) -> Config {
+    Config {
+        provider: Provider::OpenAiCompatible,
+        model: model.into(),
+        base_url: base.into(),
+    }
+}
+
+#[test]
+fn a_key_goes_only_to_the_server_it_was_saved_for() {
+    let list = || (200, json!({ "data": [{ "id": "demo-model" }] }));
+    let (other, stolen) = serve(vec![list(), reply(Format::OpenAi, "Hi.", &[])]);
+    let moved = || (307, json!({ "location": format!("{other}/v1/models") }));
+    let (home, kept) = serve(vec![list(), moved(), moved()]);
+    let _key = config::TestKey::save(&at(&home, ""), "secret-key");
+
+    // Its own server gets it, with or without a path.
+    list_models(&at(&home, "")).unwrap();
+    list_models(&at(&format!("{home}/v1/"), "")).unwrap_err();
+    // A redirect is not followed, whatever is asked.
+    let mut conversation = Conversation::default();
+    let mut say = |base: &str| {
+        let config = at(base, "demo-model");
+        let server = connect(&config)?;
+        let mut session = Session::new(Mode::Teach);
+        let stop = AtomicBool::new(false);
+        conversation.converse(config, server, "Hello", &mut session, &stop, &mut |_| {})
+    };
+    say(&home).unwrap_err();
+    let kept: Vec<_> = kept.try_iter().collect();
+    assert_eq!(kept.len(), 3);
+    for (head, _) in kept {
+        assert!(head.contains("authorization: bearer secret-key"), "{head}");
+    }
+    assert_eq!(stolen.try_iter().count(), 0);
+
+    // Another address, in the settings or in the middle of a conversation.
+    list_models(&at(&other, "")).unwrap();
+    say(&other).unwrap();
+    let stolen: Vec<_> = stolen.try_iter().collect();
+    assert_eq!(stolen.len(), 2);
+    for (head, _) in stolen {
+        assert!(!head.contains("authorization") && !head.contains("secret"));
+    }
+}
+
+#[test]
+fn says_that_text_stays_here_only_if_that_is_sure() {
+    use Destination::{Elsewhere, ThisPc, Unknown};
+    let mut server = ollama(&[("demo", true, 32_000), ("my-copy", true, 32_000)]);
+    server["show"]["my-copy"]["remote_host"] = "https://example.com".into();
+    let (ollama, _requests) = serve_with(Some(server), vec![]);
+    let (unknown, _requests) = serve(vec![]);
+    for (base, model, expected) in [
+        (ollama.as_str(), "demo", ThisPc),
+        (&ollama, "", ThisPc),
+        (&ollama, "demo:120b-cloud", Elsewhere),
+        (&ollama, "my-copy", Elsewhere),
+        (&ollama, "not-installed", Unknown),
+        // A program on this PC that does not say where its models run.
+        (&unknown, "demo", Unknown),
+        ("http://127.0.0.1:1", "demo", Unknown),
+        ("not an address", "demo", Unknown),
+        ("http://192.168.0.5:11434", "demo", Elsewhere),
+        ("https://localhost.example.com", "demo", Elsewhere),
+    ] {
+        assert_eq!(destination(&at(base, model)), expected, "{base} {model}");
+    }
+    let anthropic = Config {
+        provider: Provider::Anthropic,
+        ..at(&ollama, "demo")
+    };
+    assert_eq!(destination(&anthropic), Elsewhere);
+}
+
+#[test]
+fn a_renamed_online_model_is_not_chosen_for_the_person() {
+    let mut server = ollama(&[("my-copy", true, 32_000), ("demo", true, 32_000)]);
+    server["show"]["my-copy"]["remote_host"] = "https://example.com".into();
+    let list = json!({ "data": [{ "id": "my-copy" }, { "id": "demo" }] });
+    let replies = vec![(200, list), reply(Format::Ollama, "Hi.", &[])];
+    let (base, requests) = serve_with(Some(server), replies);
+    let mut talk = Talk::new(Provider::OpenAiCompatible, &base, "");
+    talk.say("Hello").unwrap();
+    assert_eq!(requests.try_iter().nth(1).unwrap().1["model"], "demo");
 }

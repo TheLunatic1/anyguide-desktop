@@ -3,7 +3,7 @@
 
 use super::ai::{Ai, Choice, Model};
 use crate::act::Mode;
-use crate::brain::Event;
+use crate::brain::{Destination, Event};
 
 /// Older lines are dropped; the person only needs the recent ones.
 const MAX_LINES: usize = 50;
@@ -293,6 +293,10 @@ pub struct Settings {
     pub typing_model: bool,
     /// Tells a slow answer about another server apart from the current one.
     pub lookup: u32,
+    /// Where what is read goes. Unknown until the server was asked.
+    pub destination: Destination,
+    /// The same as `lookup`, for the destination.
+    pub check: u32,
     pub note: Option<String>,
     /// Whether the saved settings are enough to start a job.
     pub ready: bool,
@@ -308,6 +312,8 @@ impl Settings {
             models: Models::Unknown,
             typing_model: false,
             lookup: 0,
+            destination: Destination::Unknown,
+            check: 0,
             note: None,
             ready: false,
         };
@@ -343,6 +349,19 @@ impl Settings {
     pub fn forget_models(&mut self) {
         self.lookup += 1;
         self.models = Models::Unknown;
+    }
+
+    /// Claims nothing until a new answer arrives, and returns its number.
+    pub fn forget_destination(&mut self) -> u32 {
+        self.check += 1;
+        self.destination = Destination::Unknown;
+        self.check
+    }
+
+    pub fn found_destination(&mut self, check: u32, found: Destination) {
+        if check == self.check {
+            self.destination = found;
+        }
     }
 
     /// Marks a new lookup and returns its number, or nothing if it is too
@@ -550,6 +569,17 @@ mod tests {
         assert!(matches!(s.models, Models::Looking));
         s.found_models(new, Ok(vec!["right".into()]));
         assert!(s.picking());
+    }
+
+    #[test]
+    fn an_old_answer_never_claims_that_text_stays_here() {
+        let mut s = settings(Ai::Local);
+        let old = s.forget_destination();
+        let new = s.forget_destination();
+        s.found_destination(old, Destination::ThisPc);
+        assert_eq!(s.destination, Destination::Unknown);
+        s.found_destination(new, Destination::Elsewhere);
+        assert_eq!(s.destination, Destination::Elsewhere);
     }
 
     #[test]

@@ -337,14 +337,54 @@ impl Conversation {
 }
 
 /// The models the provider offers, for the person to choose from.
-#[allow(dead_code)] // Used by the app window.
 pub fn list_models(config: &Config) -> Result<Vec<String>> {
     let models = models(&connect(config)?, &AtomicBool::new(false))?;
     Ok(models.iter().map(|m| model_id(m).to_owned()).collect())
 }
 
+/// Where the text that AnyGuide reads ends up.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Destination {
+    ThisPc,
+    Elsewhere,
+    /// Nobody could be asked, or the program on this PC may pass it on.
+    Unknown,
+}
+
+/// Says where text goes with these settings. "This PC" only if that is sure.
+/// It may ask the server, which can be slow.
+pub fn destination(config: &Config) -> Destination {
+    if config.provider == Provider::Anthropic {
+        return Destination::Elsewhere;
+    }
+    // Only facts about the server are needed, so no key is sent.
+    let Ok(server) = openai::server(&config.base_url, None) else {
+        return Destination::Unknown;
+    };
+    if !server.is_local() {
+        return Destination::Elsewhere;
+    }
+    let stop = AtomicBool::new(false);
+    let Ok(Some(ollama)) = ollama::find(&server, &stop) else {
+        return Destination::Unknown;
+    };
+    let model = config.model.trim();
+    if model.is_empty() {
+        // Left to choose, AnyGuide never takes a model that runs online.
+        return Destination::ThisPc;
+    }
+    if ollama::has_online_name(model) {
+        return Destination::Elsewhere;
+    }
+    match ollama.details(model, &stop) {
+        Ok(details) if ollama::runs_online(&details) => Destination::Elsewhere,
+        Ok(_) => Destination::ThisPc,
+        Err(_) => Destination::Unknown,
+    }
+}
+
 fn connect(config: &Config) -> Result<Server> {
-    let key = config::api_key(config.provider)?;
+    let key = config::api_key(config)?;
     match config.provider {
         // The configured address is ignored, so that this key can never be sent
         // to a server that was meant for another provider.
@@ -503,7 +543,7 @@ fn usable(models: &[Value], local: bool) -> Vec<&Value> {
         let id = model_id(model);
         // Ollama also offers models that run online. The person has not agreed
         // to that, so these are used only if chosen in the settings.
-        let online = local && id.ends_with("cloud");
+        let online = local && ollama::has_online_name(id);
         !id.is_empty() && !id.contains("embed") && !online
     };
     models.iter().filter(works).collect()
@@ -512,7 +552,8 @@ fn usable(models: &[Value], local: bool) -> Vec<&Value> {
 fn with_tools(ollama: &ollama::Found, found: &[Value], stop: &AtomicBool) -> Result<Vec<String>> {
     let mut able = Vec::new();
     for model in usable(found, true) {
-        if ollama::can_use_tools(&ollama.details(model_id(model), stop)?) {
+        let details = ollama.details(model_id(model), stop)?;
+        if ollama::can_use_tools(&details) && !ollama::runs_online(&details) {
             able.push(model_id(model).to_owned());
         }
     }

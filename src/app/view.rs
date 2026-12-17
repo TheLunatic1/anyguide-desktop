@@ -10,6 +10,7 @@ use super::ai::{Ai, Model};
 use super::state::{Focus, Job, Line, MODES, Models, Screen, Settings, State, Status};
 use super::{App, Message, look};
 use crate::act::Mode;
+use crate::brain::Destination;
 
 // Names of the fields, used to put the cursor in them.
 pub const GOAL: &str = "goal";
@@ -319,8 +320,16 @@ fn model(state: &State) -> View<'_> {
 
 fn privacy(s: &Settings) -> &'static str {
     match s.ai {
-        Ai::Local if s.local.stays_here() => "What AnyGuide reads stays on this PC.",
-        Ai::Local => "What AnyGuide reads is sent to this server.",
+        Ai::Local if !s.local.stays_here() => "What AnyGuide reads is sent to this server.",
+        Ai::Local => match s.destination {
+            Destination::ThisPc => "What AnyGuide reads stays on this PC.",
+            Destination::Elsewhere => {
+                "This model runs online. What AnyGuide reads is sent over the internet."
+            }
+            Destination::Unknown => {
+                "What AnyGuide reads goes to this server. It may send it on over the internet."
+            }
+        },
         Ai::Cloud => "What AnyGuide reads is sent to Anthropic. Windows keeps your key.",
     }
 }
