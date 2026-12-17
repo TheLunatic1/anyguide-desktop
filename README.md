@@ -70,7 +70,7 @@ In "Do it for me", AnyGuide does these **without asking**:
 
 It asks before everything else, for example other buttons, check boxes, links, double-clicks, Enter, replacing text that is already in a field, clicking text it read from a picture, changing or deleting files, files that often hold keys, the clipboard, web pages, programs and commands.
 
-In "Show me how" and "Help me", it also asks before it reads a file. Looking at folder and file names never asks.
+In "Show me how" and "Help me", it also asks before it reads a file. In every mode it asks before it looks at folder and file names or takes a picture of the screen.
 
 This is careful, but it is not a guarantee. In some apps, typing has an effect right away. If you want to decide every time, use "Help me, ask each time".
 

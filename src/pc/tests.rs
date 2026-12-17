@@ -67,11 +67,11 @@ const MODES: [Mode; 3] = [Mode::Teach, Mode::Help, Mode::Do];
 fn every_tool_follows_the_table() {
     use Rule::{Asks, Free, Refused};
     let table = [
-        ("list_folder", [Free, Free, Free]),
-        ("find_files", [Free, Free, Free]),
+        ("list_folder", [Asks, Asks, Asks]),
+        ("find_files", [Asks, Asks, Asks]),
         ("system_info", [Free, Free, Free]),
         ("list_processes", [Free, Free, Free]),
-        ("screenshot", [Free, Free, Free]),
+        ("screenshot", [Asks, Asks, Asks]),
         ("read_file", [Asks, Asks, Free]),
         ("read_clipboard", [Asks, Asks, Asks]),
         ("write_file", [Refused, Asks, Asks]),
@@ -201,29 +201,44 @@ fn a_file_that_holds_keys_is_asked_about_also_in_do_mode() {
 }
 
 #[test]
-fn looking_around_is_free_in_every_mode() {
+fn file_names_are_shown_only_after_a_yes_in_every_mode() {
     for mode in MODES {
         let mut tried = Tried::answering(false);
+        let folder = tried.temp.0.display().to_string();
+        let refused = tried.refused(mode, "list_folder", json!({ "folder": folder }));
+        assert!(refused.contains(NOT_ALLOWED), "{refused}");
+        let refused = tried.refused(
+            mode,
+            "find_files",
+            json!({ "folder": folder, "name": "*.txt" }),
+        );
+        assert!(refused.contains(NOT_ALLOWED), "{refused}");
+        assert!(
+            tried.questions().iter().all(|q| q.contains(&folder)),
+            "{mode:?}"
+        );
+
+        let mut tried = Tried::answering(true);
         let folder = tried.temp.0.display().to_string();
         let listed = tried
             .call(mode, "list_folder", json!({ "folder": folder }))
             .unwrap();
-        assert!(
-            listed.contains("Own\\") && listed.contains("notes.txt  (5 bytes)"),
-            "{listed}"
-        );
+        assert!(listed.contains("notes.txt  (5 bytes)"), "{listed}");
         let found = tried.call(
             mode,
             "find_files",
             json!({ "folder": folder, "name": "*.txt" }),
         );
         assert_eq!(found.unwrap(), tried.temp.path("notes.txt"));
-        assert!(
-            tried
-                .call(mode, "system_info", json!({}))
-                .unwrap()
-                .contains("Disk")
-        );
+    }
+}
+
+#[test]
+fn system_facts_are_free_in_every_mode() {
+    for mode in MODES {
+        let mut tried = Tried::answering(false);
+        let info = tried.call(mode, "system_info", json!({})).unwrap();
+        assert!(info.contains("Disk"));
         assert!(tried.call(mode, "list_processes", json!({})).is_ok());
         assert!(tried.questions().is_empty(), "{mode:?}");
     }

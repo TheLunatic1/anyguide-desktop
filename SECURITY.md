@@ -58,6 +58,6 @@ A problem here is: the dialog shows something else than what runs, a command run
 - **Other software running as you.** It can click, type and read the screen without AnyGuide. It can also start AnyGuide in any mode, or press "Yes" in its dialog.
 - **An AI agent with other powerful tools.** AnyGuide's rules cover only what goes through AnyGuide. An agent that can also run commands or control the mouse can go around them.
 - **What an AI does with text it reads.** An AI that uses AnyGuide gets window titles, control names and sometimes all the text in a window. Where that text goes next depends on the AI or agent you choose.
-- **What the looking tools show.** In every mode an AI can list folders, find files, list running programs and take screenshots without a question. In `do` mode it can also read ordinary text files.
+- **What the looking tools show.** In every mode an AI can list running programs and read system facts without a question. Listing folders, finding files and screenshots always ask. In `do` mode it can also read ordinary text files.
 - **Harm from actions that do not need approval.** In `do` mode ("Do it for me") some actions happen without a question. See [the safety rules](README.md#safety-rules) and the [full list](docs/MCP.md#when-approval-is-needed-in-do-mode). Use `teach` or `help` if you want to decide every time.
 - **Other programs reading your API key.** Windows Credential Manager protects keys from other Windows users, not from programs that run as you.

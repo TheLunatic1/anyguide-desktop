@@ -59,9 +59,9 @@ pub enum Rule {
 /// In Do mode open_path still asks for web pages and whatever can run.
 pub fn rule(tool: &str, mode: Mode) -> Option<Rule> {
     Some(match tool {
-        "list_folder" | "find_files" | "system_info" | "list_processes" | "screenshot" => {
-            Rule::Free
-        }
+        "system_info" | "list_processes" => Rule::Free,
+        // File names and what is on screen can be private, so these always ask.
+        "list_folder" | "find_files" | "screenshot" => Rule::Asks,
         "read_file" if mode == Mode::Do => Rule::Free,
         // The clipboard often holds a password that was just copied.
         "read_file" | "read_clipboard" => Rule::Asks,
@@ -166,8 +166,22 @@ impl Pc {
         };
         let guard = self.guard();
         let reply = match name {
-            "list_folder" => files::list_folder(&guard, text("folder")?)?,
-            "find_files" => files::find_files(&guard, text("folder")?, text("name")?)?,
+            "list_folder" => {
+                let folder = guard.resolve(text("folder")?)?;
+                let question = format!("see the names in this folder:\n\n{}", folder.display());
+                self.permit(stop, true, &question)?;
+                files::list_folder(&guard, text("folder")?)?
+            }
+            "find_files" => {
+                let folder = guard.resolve(text("folder")?)?;
+                let name = text("name")?;
+                let question = format!(
+                    "search for \"{name}\" in this folder and everything in it:\n\n{}",
+                    folder.display()
+                );
+                self.permit(stop, true, &question)?;
+                files::find_files(&guard, text("folder")?, name)?
+            }
             "read_file" => {
                 let path = guard.resolve(text("path")?)?;
                 let asks = asks || files::looks_secret(&path);
@@ -286,15 +300,23 @@ impl Pc {
                 self.permit(stop, asks, &question)?;
                 machine::write_clipboard(new)?
             }
-            "screenshot" => return self.screenshot(args),
+            "screenshot" => return self.screenshot(args, stop),
             "click_at" | "type_keys" => self.point(name, args, stop)?,
             _ => bail!("unknown tool \"{name}\""),
         };
         Ok(reply.into())
     }
 
-    fn screenshot(&mut self, args: &Value) -> Result<Reply> {
+    fn screenshot(&mut self, args: &Value, stop: &mut Stop) -> Result<Reply> {
         let window = args["window"].as_str().filter(|w| !w.trim().is_empty());
+        let question = match window {
+            Some(window) => format!("take a picture of the window \"{window}\""),
+            None => format!(
+                "take a picture of everything on screen {}",
+                args["screen"].as_u64().unwrap_or(1)
+            ),
+        };
+        self.permit(stop, true, &question)?;
         let (picture, shot) = match window {
             Some(window) => screen::of_window(Ui::new()?.find_window(window)?.handle()?)?,
             None => screen::of_screen(args["screen"].as_u64().unwrap_or(1))?,
