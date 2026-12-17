@@ -36,6 +36,11 @@ impl Area {
         x >= self.left && x < self.right && y >= self.top && y < self.bottom
     }
 
+    /// Width and height.
+    pub fn size(self) -> (i32, i32) {
+        (self.right - self.left, self.bottom - self.top)
+    }
+
     pub fn centre(self) -> (i32, i32) {
         ((self.left + self.right) / 2, (self.top + self.bottom) / 2)
     }

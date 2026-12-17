@@ -74,7 +74,7 @@ const PROPERTIES: &[UIProperty] = &[
 pub struct Window {
     pub title: String,
     pub exe: String,
-    path: String,
+    pub path: String,
     element: UIElement,
 }
 
@@ -573,7 +573,7 @@ impl Ui {
     }
 
     /// Also true when the app does not say.
-    fn in_password_field(&self) -> bool {
+    pub fn in_password_field(&self) -> bool {
         let focused = self.automation.get_focused_element();
         focused.and_then(|e| e.is_password()).unwrap_or(true)
     }

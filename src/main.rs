@@ -8,6 +8,7 @@ mod input;
 mod launch;
 mod mcp;
 mod overlay;
+mod pc;
 mod search;
 mod spots;
 mod store;
@@ -89,6 +90,7 @@ enum Command {
 }
 
 fn main() -> Result<()> {
+    pc::stay_unelevated();
     system::enable_dpi_awareness();
     let Some(command) = Cli::parse().command else {
         return app::run();
