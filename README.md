@@ -1,28 +1,85 @@
+<div align="center">
+
 # AnyGuide
 
-**AnyGuide shows you where to click in Windows apps, or does the clicking for you.**
+**Shows you where to click in any Windows app, or does the clicking for you. Say what you want to do in your own words, and a glowing ring points the way.**
 
-<!-- TODO: demo GIF goes here. Show a glow around a button, the person clicking it, and the next step. -->
+*Made by [TheLunatic1 (Salman Toha)](https://github.com/TheLunatic1)* · **v0.1.0** · Apache-2.0
 
-Say what you want to do, in your own words. Then choose how much AnyGuide may do:
+<p>
+  <a href="https://github.com/TheLunatic1/anyguide-desktop/releases"><img src="https://img.shields.io/github/v/release/TheLunatic1/anyguide-desktop?style=flat-square&color=ffb400" alt="Latest Release" /></a>
+  <a href="https://github.com/TheLunatic1/anyguide-desktop/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/TheLunatic1/anyguide-desktop/ci.yml?branch=main&style=flat-square&label=CI" alt="CI Status" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-10b981?style=flat-square" alt="Apache-2.0 License" /></a>
+  <img src="https://img.shields.io/badge/Platform-Windows-3b82f6?style=flat-square" alt="Windows" />
+</p>
 
-| | What happens |
+<img src="docs/demo.gif" alt="AnyGuide demo: the person types 'Save this letter as a PDF', picks Show me how, and an amber ring points at the Export as PDF button" width="880" />
+
+</div>
+
+---
+
+> **This is an early version.** So far, the built-in AI has been tested only with simulated models, not with real ones. Expect mistakes, and use "Show me how" or "Help me" for anything important.
+
+---
+
+## Table of Contents
+
+1. [Features](#features)
+2. [Installation & Downloads](#installation--downloads)
+3. [How to Start](#how-to-start)
+4. [Safety Rules](#safety-rules)
+5. [Privacy](#privacy)
+6. [Limits Today](#limits-today)
+7. [Building from Source](#building-from-source)
+8. [For Developers: Command Line](#for-developers-command-line)
+9. [For Developers: AI Agents (MCP)](#for-developers-ai-agents-mcp)
+10. [Contributing & License](#contributing--license)
+
+---
+
+## Features
+
+### Three modes: you choose how much it may do
+
+| Mode | What happens |
 |---|---|
 | **Show me how** | A glowing ring shows you where to click. You do every click yourself. |
 | **Help me, ask each time** | AnyGuide clicks and types for you, but asks before every action. |
 | **Do it for me** | AnyGuide works alone, and asks before anything it does not know to be harmless. |
 
-AnyGuide starts with "Show me how".
+AnyGuide always starts in "Show me how".
 
-It is free and open source. It can work with a free AI that runs on your own PC.
+### Works with any app, in your language
+- Say what you want in your own words, in any language your AI understands. AnyGuide reads apps in whatever language Windows uses.
+- **Free and open source.** It can work with a free AI that runs on your own PC, with no account.
 
-> **This is an early version.** So far, the built-in AI has been tested only with simulated models, not with real ones. Expect mistakes, and use "Show me how" or "Help me" for anything important. There is no installer yet, so you need to [build it yourself](#build-it-yourself).
+### What it can do
+- See which windows are open, and open an app from your Start menu.
+- Read the buttons, menus, fields, tabs and lists in a window. It uses Windows UI Automation, the same system that screen readers use.
+- Read the text in apps that draw their own buttons. It takes a picture of that one window and uses the text recognition built into Windows.
+- Put a glow and a short message around one thing, and notice when you click it.
+- If you allow it: click, right-click, double-click, type, press keys and scroll.
+- Work with the rest of your PC: list and find files, read and write text files, move, copy and delete (to the Recycle Bin), open files and web pages, close apps, use the clipboard, and run a PowerShell command.
 
-Made by [TheLunatic1 (Salman Toha)](https://github.com/TheLunatic1).
+---
 
-## How to start
+## Installation & Downloads
 
-1. **Open AnyGuide.** Double-click `anyguide.exe`.
+Ready-made downloads for **Windows (x64)** are on [GitHub Releases](https://github.com/TheLunatic1/anyguide-desktop/releases). Each release has two files. Pick one:
+
+| File | What it is |
+|---|---|
+| `AnyGuide-<version>-setup.msi` | **Installer.** Adds AnyGuide to your Start menu. You do not need administrator rights. |
+| `AnyGuide-<version>-portable.exe` | **Standalone.** Nothing to install: save it in any folder and double-click it. |
+
+Both are the same program. Use the installer if you want a Start menu entry; use the portable file if you prefer to keep things simple or cannot install programs.
+
+---
+
+## How to Start
+
+1. **Open AnyGuide.** Start it from the Start menu if you installed it, or double-click the portable `.exe`.
 2. **Choose an AI.**
    - **A free AI on this PC.** Install [Ollama](https://ollama.com), then run `ollama pull qwen3` in a terminal to download a model. You need no account. A PC with little memory may be slow.
    - **Anthropic.** Paste a key from your Anthropic account. Using it costs money.
@@ -35,16 +92,9 @@ The window makes room for a small strip that shows each step. When AnyGuide is d
 
 **Ctrl+Shift+F1** also opens and hides the AnyGuide window at any time. If another app already uses these keys, AnyGuide picks other ones and shows them at the bottom of its window. When you close the window, AnyGuide stays next to the clock. Right-click its icon there to quit.
 
-## What it can do
+---
 
-- See which windows are open, and open an app from your Start menu.
-- Read the buttons, menus, fields, tabs and lists in a window. It uses Windows UI Automation, the same system that screen readers use.
-- Read the text in apps that draw their own buttons. It takes a picture of that one window and uses the text recognition built into Windows.
-- Put a glow and a short message around one thing, and notice when you click it.
-- If you allow it: click, right-click, double-click, type, press keys and scroll.
-- Work with the rest of your PC: list and find files, read and write text files, move, copy and delete (to the Recycle Bin), open files and web pages, close apps, use the clipboard, and run a PowerShell command.
-
-## Safety rules
+## Safety Rules
 
 These rules are in the program itself, mostly in [`src/act.rs`](src/act.rs). An AI cannot switch them off.
 
@@ -55,6 +105,8 @@ These rules are in the program itself, mostly in [`src/act.rs`](src/act.rs). An 
 - **No passwords.** It refuses to type into password fields.
 - **Some places are closed.** AnyGuide never reads or changes its own settings and program, or the folders where Windows keeps saved passwords.
 - **A command always asks.** Before a PowerShell command runs, you see the exact command, in every mode. AnyGuide never asks for administrator rights.
+
+### What "Do it for me" does without asking
 
 In "Do it for me", AnyGuide does these **without asking**:
 
@@ -74,11 +126,15 @@ In "Show me how" and "Help me", it also asks before it reads a file. In every mo
 
 This is careful, but it is not a guarantee. In some apps, typing has an effect right away. If you want to decide every time, use "Help me, ask each time".
 
+---
+
 ## Privacy
 
 AnyGuide has no account and no tracking. It connects only to the AI you choose.
 
-**What the AI gets.** While AnyGuide works, it can read the windows you have open: their titles, the names of buttons, files, messages and tabs, and sometimes all the text in a picture of a window. It can also look at the names of your files and folders and of running programs, and read text files as the safety rules allow. Pictures are never saved, and the built-in AI is not sent pictures. The text, your request and the conversation go to your AI:
+### What the AI gets
+
+While AnyGuide works, it can read the windows you have open: their titles, the names of buttons, files, messages and tabs, and sometimes all the text in a picture of a window. It can also look at the names of your files and folders and of running programs, and read text files as the safety rules allow. Pictures are never saved, and the built-in AI is not sent pictures. The text, your request and the conversation go to your AI:
 
 - **A model on this PC:** the text stays on your PC. Ollama also offers models that run online. AnyGuide checks the model you chose, and the settings screen tells you if what it reads stays on this PC, goes over the internet, or if AnyGuide cannot tell. AnyGuide never picks an online model by itself.
 - **Anthropic:** the text goes to Anthropic, under its privacy rules.
@@ -86,7 +142,7 @@ AnyGuide has no account and no tracking. It connects only to the AI you choose.
 
 Close windows with private things before you start, if you do not want the AI to see them.
 
-**What is saved on your PC:**
+### What is saved on your PC
 
 | What | Where |
 |---|---|
@@ -94,6 +150,8 @@ Close windows with private things before you start, if you do not want the AI to
 | Maps: which controls each app has | `%LOCALAPPDATA%\AnyGuide\maps.db` |
 | That you have seen the welcome screen | `%LOCALAPPDATA%\AnyGuide\welcomed` |
 | API keys | Windows Credential Manager, not in a file |
+
+### Conversations and maps
 
 **Conversations are not saved.** They are in memory only, and are gone when you press "New task" or quit.
 
@@ -108,15 +166,18 @@ Close windows with private things before you start, if you do not want the AI to
 
 No filter is perfect, so a personal word could still get through. The list of programs also shows which apps you used AnyGuide with. To see it, run `anyguide maps`.
 
-**To delete everything:** remove your key in AnyGuide's settings, quit AnyGuide, and run this in PowerShell:
+### Deleting everything
+
+Remove your key in AnyGuide's settings, quit AnyGuide, and run this in PowerShell:
 
 ```powershell
 Remove-Item "$env:LOCALAPPDATA\AnyGuide" -Recurse
 ```
 
-## Limits today
+---
 
-- **No installer or ready-made download yet.**
+## Limits Today
+
 - **Windows only.** It is developed on Windows 11. An Android version is planned, but does not exist yet.
 - **Admin prompts are off-limits.** Windows hides them from other apps on purpose, so you must answer them yourself. Apps that run as administrator can also be out of reach.
 - **Apps that draw their own buttons:**
@@ -127,7 +188,9 @@ Remove-Item "$env:LOCALAPPDATA\AnyGuide" -Recurse
 - It sees only what is on the screen now. A button in a closed menu appears after the menu is opened.
 - It notices clicks with the main mouse button. If you use the keyboard for a step, it keeps waiting until the time is up.
 
-## Build it yourself
+---
+
+## Building from Source
 
 You need Windows and the current stable [Rust](https://rustup.rs). The Rust installer will also ask you to install the Visual Studio C++ Build Tools.
 
@@ -139,7 +202,22 @@ cargo build --release --locked
 
 The program is then `target\release\anyguide.exe`. You can copy it to any folder.
 
-## For developers: the command line
+### Build & Test Commands
+
+```powershell
+# Formatting (CI fails on unformatted code)
+cargo fmt --check
+
+# Strict lint check
+cargo clippy --locked --all-targets -- -D warnings
+
+# Run all tests
+cargo test --locked
+```
+
+---
+
+## For Developers: Command Line
 
 Without a command, `anyguide` opens the window. With a command, it works in the terminal. The examples assume that its folder is in your `PATH`.
 
@@ -164,7 +242,9 @@ anyguide show calculator Five --say "Press 5"
 
 `<window>` is part of the window's title, or the program's name. `<target>` is the name of the control. Use quotes if it has spaces: `anyguide press calculator "Square root"`.
 
-## For developers: other AI agents (MCP)
+---
+
+## For Developers: AI Agents (MCP)
 
 MCP is a common way to give tools to AI agents. With it, your own agent can use AnyGuide under the same safety rules. Most MCP clients accept a block like this:
 
@@ -185,10 +265,12 @@ Put it wherever your own client keeps its MCP settings, and change the path to w
 
 All tools and replies are described in [docs/MCP.md](docs/MCP.md).
 
-## Help and contribute
+---
 
-Found a bug or have an idea? [Open an issue](https://github.com/TheLunatic1/anyguide-desktop/issues). To work on the code, read [CONTRIBUTING.md](CONTRIBUTING.md). For security problems, please follow [SECURITY.md](SECURITY.md) and do not open a public issue.
+## Contributing & License
 
-## Licence
+Found a bug or have an idea? [Open an issue](https://github.com/TheLunatic1/anyguide-desktop/issues). To work on the code, read [`CONTRIBUTING.md`](CONTRIBUTING.md) and [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md). Report security problems privately as described in [`SECURITY.md`](SECURITY.md), not in public issues.
 
-[Apache License 2.0](LICENSE). See also [NOTICE](NOTICE) and [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
+AnyGuide is licensed under the [Apache License 2.0](LICENSE); see [`NOTICE`](NOTICE). Third-party components are listed in [`THIRD-PARTY-NOTICES.md`](THIRD-PARTY-NOTICES.md).
+
+Made by [Salman Toha (TheLunatic1)](https://github.com/TheLunatic1).
