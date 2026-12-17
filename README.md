@@ -42,6 +42,7 @@ The window makes room for a small strip that shows each step. When AnyGuide is d
 - Read the text in apps that draw their own buttons. It takes a picture of that one window and uses the text recognition built into Windows.
 - Put a glow and a short message around one thing, and notice when you click it.
 - If you allow it: click, right-click, double-click, type, press keys and scroll.
+- Work with the rest of your PC: list and find files, read and write text files, move, copy and delete (to the Recycle Bin), open files and web pages, close apps, use the clipboard, and run a PowerShell command.
 
 ## Safety rules
 
@@ -52,6 +53,8 @@ These rules are in the program itself, mostly in [`src/act.rs`](src/act.rs). An 
 - **Stop means stop.** After Stop or Esc, AnyGuide asks you before its next action in that task, even in "Do it for me".
 - **You approve, not the AI.** The question is a normal Windows dialog. "No" is already selected, so pressing Enter means no. AnyGuide never lets an AI see or press its own windows.
 - **No passwords.** It refuses to type into password fields.
+- **Some places are closed.** AnyGuide never reads or changes its own settings and program, or the folders where Windows keeps saved passwords.
+- **A command always asks.** Before a PowerShell command runs, you see the exact command, in every mode. AnyGuide never asks for administrator rights.
 
 In "Do it for me", AnyGuide does these **without asking**:
 
@@ -62,19 +65,22 @@ In "Do it for me", AnyGuide does these **without asking**:
 - press "Minimize", "Maximize", "Zoom in" or "Zoom out";
 - scroll;
 - type into an **empty** field, if the text has no line break or tab;
-- press keys that normally only move around, copy or search: Tab, the arrow keys, Home, End, Page Up, Page Down, Ctrl+A, Ctrl+C, Ctrl+F and a few more. In a terminal it asks for these too.
+- press keys that only move around, copy or search, such as Tab, the arrow keys and Ctrl+F. It first looks where the cursor is: on a slider or a list of choices, an arrow key changes something, so there it asks. In a terminal it always asks;
+- look at folders, file names, running programs and facts about the PC, read text files, and open ordinary files and folders.
 
-It asks before everything else, for example other buttons, check boxes, links, double-clicks, Enter, replacing text that is already in a field, and clicking text it read from a picture.
+It asks before everything else, for example other buttons, check boxes, links, double-clicks, Enter, replacing text that is already in a field, clicking text it read from a picture, changing or deleting files, files that often hold keys, the clipboard, web pages, programs and commands.
 
-This is careful, but it is not a guarantee. In some apps, typing has an effect right away, and an arrow key can change a setting. If you want to decide every time, use "Help me, ask each time".
+In "Show me how" and "Help me", it also asks before it reads a file. Looking at folder and file names never asks.
+
+This is careful, but it is not a guarantee. In some apps, typing has an effect right away. If you want to decide every time, use "Help me, ask each time".
 
 ## Privacy
 
 AnyGuide has no account and no tracking. It connects only to the AI you choose.
 
-**What the AI gets.** While AnyGuide works, it can read the windows you have open: their titles, the names of buttons, files, messages and tabs, and sometimes all the text in a picture of a window. The picture itself is never sent or saved. The text, your request and the conversation go to your AI:
+**What the AI gets.** While AnyGuide works, it can read the windows you have open: their titles, the names of buttons, files, messages and tabs, and sometimes all the text in a picture of a window. It can also look at the names of your files and folders and of running programs, and read text files as the safety rules allow. Pictures are never saved, and the built-in AI is not sent pictures. The text, your request and the conversation go to your AI:
 
-- **A model on this PC:** the text stays on your PC. But Ollama also offers models that run online. Their names end in "cloud". If you choose one of those, the text leaves your PC.
+- **A model on this PC:** the text stays on your PC. Ollama also offers models that run online. AnyGuide checks the model you chose, and the settings screen tells you if what it reads stays on this PC, goes over the internet, or if AnyGuide cannot tell. AnyGuide never picks an online model by itself.
 - **Anthropic:** the text goes to Anthropic, under its privacy rules.
 - **Another server address you typed:** the text goes to that server.
 
