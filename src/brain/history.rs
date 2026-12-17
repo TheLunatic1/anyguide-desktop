@@ -63,9 +63,16 @@ pub fn compact(result: &str) -> String {
     lines.unwrap_or_else(|| result.into())
 }
 
+/// In the order of the keys, whichever order serde_json keeps.
+fn sorted(map: &Map<String, Value>) -> impl Iterator<Item = (&String, &Value)> {
+    let mut pairs: Vec<_> = map.iter().collect();
+    pairs.sort_by(|a, b| a.0.cmp(b.0));
+    pairs.into_iter()
+}
+
 fn list_controls(window: &Map<String, Value>, controls: &[&Map<String, Value>]) -> String {
     let mut text = String::new();
-    for (key, value) in window.iter().filter(|(key, _)| *key != "controls") {
+    for (key, value) in sorted(window).filter(|(key, _)| *key != "controls") {
         let _ = writeln!(text, "{key}: {value}");
     }
     fn field<'a>(control: &'a Map<String, Value>, key: &str) -> &'a str {
@@ -83,7 +90,7 @@ fn list_controls(window: &Map<String, Value>, controls: &[&Map<String, Value>]) 
             // As JSON, so that a name cannot pretend to be a second line.
             let _ = write!(text, " {}", Value::from(name));
         }
-        for (key, value) in *control {
+        for (key, value) in sorted(control) {
             let useless = match key.as_str() {
                 "kind" | "name" => true,
                 "enabled" => *value == true,
