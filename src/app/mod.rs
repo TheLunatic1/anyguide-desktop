@@ -61,6 +61,7 @@ enum Message {
     Heard(brain::Event),
     Ended(Result<String, String>),
     Models(u32, Result<Vec<String>, String>),
+    Destination(u32, brain::Destination),
     Desktop(Signal),
     Handle(window::Id, isize),
     Focused(window::Id, bool),
@@ -195,8 +196,9 @@ impl App {
                 return self.find_models();
             }
             Message::Address(text) => {
-                state.settings.local.address = text;
+                state.settings.local.set_address(text);
                 state.settings.forget_models();
+                state.settings.forget_destination();
                 state.focus = Some(Focus::Address);
             }
             Message::Key(text) => {
@@ -205,7 +207,7 @@ impl App {
             }
             Message::RemoveKey => {
                 let settings = &mut state.settings;
-                match ai::save_key(settings.ai, "") {
+                match ai::save_key(settings.ai, settings.choice(), "") {
                     Ok(()) => {
                         settings.choice_mut().key_saved = false;
                         settings.ready = false;
@@ -221,6 +223,7 @@ impl App {
                     state.focus = Some(Focus::Model);
                 }
                 state.settings.choice_mut().model = model;
+                return self.find_destination();
             }
             Message::TypeModel => {
                 state.settings.typing_model = true;
@@ -241,6 +244,7 @@ impl App {
             Message::Arrow(by) => {
                 if state.focus == Some(Focus::ModelList) {
                     state.settings.step_model(by);
+                    return self.find_destination();
                 }
             }
             Message::Escape => match state.screen {
@@ -260,6 +264,7 @@ impl App {
                 }
             }
             Message::Models(lookup, result) => state.settings.found_models(lookup, result),
+            Message::Destination(check, found) => state.settings.found_destination(check, found),
             Message::Desktop(signal) => return self.signal(signal),
             Message::Handle(id, handle) => {
                 for pane in [&mut self.main, &mut self.strip] {
@@ -378,7 +383,23 @@ impl App {
         Task::batch([self.hide(), Task::stream(receiver).chain(Task::done(lost))])
     }
 
+    /// Finds out whether what is read leaves this PC.
+    fn find_destination(&mut self) -> Task<Message> {
+        let settings = &mut self.state.settings;
+        let check = settings.forget_destination();
+        let (ai, choice) = (settings.ai, settings.choice().clone());
+        let (sender, receiver) = oneshot::channel();
+        std::thread::spawn(move || sender.send(ai::destination(ai, &choice)));
+        Task::perform(receiver, move |found| {
+            Message::Destination(check, found.unwrap_or(brain::Destination::Unknown))
+        })
+    }
+
     fn find_models(&mut self) -> Task<Message> {
+        Task::batch([self.find_destination(), self.find_model_list()])
+    }
+
+    fn find_model_list(&mut self) -> Task<Message> {
         let settings = &mut self.state.settings;
         settings.typing_model = false;
         let Some(lookup) = settings.look_up_models() else {
@@ -398,7 +419,7 @@ impl App {
         settings.note = None;
         let key = std::mem::take(&mut settings.key);
         if settings.takes_key() && !key.trim().is_empty() {
-            if let Err(error) = ai::save_key(settings.ai, &key) {
+            if let Err(error) = ai::save_key(settings.ai, settings.choice(), &key) {
                 settings.note = Some(state::sentence(&error));
                 return Task::none();
             }

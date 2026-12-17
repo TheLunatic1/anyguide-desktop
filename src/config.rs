@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
+use ureq::http::Uri;
 use windows::Win32::Foundation::ERROR_NOT_FOUND;
 use windows::Win32::Security::Credentials::{
     CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC, CREDENTIALW, CredDeleteW, CredFree, CredReadW,
@@ -79,25 +80,72 @@ fn file() -> Result<PathBuf> {
     Ok(PathBuf::from(base).join("AnyGuide").join("config.json"))
 }
 
-/// Saves the key for a provider. An empty key removes the saved one.
-#[allow(dead_code)] // Used by the app window.
-pub fn set_api_key(provider: Provider, key: &str) -> Result<()> {
-    write_secret(target(provider), key)
+/// An older entry that did not say which server the key was for. Never read,
+/// because there is no telling where that key may be sent.
+const KEY_WITHOUT_SERVER: &str = "AnyGuide/OpenAI-compatible";
+
+/// Saves the key for this config's server only. An empty key removes it.
+pub fn set_api_key(config: &Config, key: &str) -> Result<()> {
+    write_secret(&target(config)?, key)?;
+    if config.provider == Provider::OpenAiCompatible {
+        write_secret(KEY_WITHOUT_SERVER, "")?;
+    }
+    Ok(())
 }
 
-#[allow(dead_code)] // Used by the app window.
-pub fn has_api_key(provider: Provider) -> bool {
-    matches!(api_key(provider), Ok(Some(_)))
+/// Whether a key is saved for exactly this config's server.
+pub fn has_api_key(config: &Config) -> bool {
+    matches!(api_key(config), Ok(Some(_)))
 }
 
-pub fn api_key(provider: Provider) -> Result<Option<String>> {
-    read_secret(target(provider))
+pub fn api_key(config: &Config) -> Result<Option<String>> {
+    read_secret(&target(config)?)
 }
 
-fn target(provider: Provider) -> &'static str {
-    match provider {
-        Provider::Anthropic => "AnyGuide/Anthropic",
-        Provider::OpenAiCompatible => "AnyGuide/OpenAI-compatible",
+/// The name a key is saved under. It contains the server, so a key can only
+/// ever be found again for the server it was saved for.
+fn target(config: &Config) -> Result<String> {
+    Ok(match config.provider {
+        Provider::Anthropic => "AnyGuide/Anthropic".into(),
+        Provider::OpenAiCompatible => format!("AnyGuide/{}", origin(&config.base_url)?),
+    })
+}
+
+/// Scheme, host and port, such as "https://example.com:443".
+fn origin(address: &str) -> Result<String> {
+    let uri = address.trim().parse::<Uri>().ok();
+    let parts = uri.as_ref().and_then(|uri| {
+        let scheme = uri.scheme_str()?;
+        let usual = match scheme {
+            "https" => 443,
+            "http" => 80,
+            _ => return None,
+        };
+        Some((scheme, uri.host()?, uri.port_u16().unwrap_or(usual)))
+    });
+    let (scheme, host, port) =
+        parts.context("the AI server address must look like https://example.com/v1")?;
+    Ok(format!("{scheme}://{}:{port}", host.to_lowercase()))
+}
+
+/// Saves a key for a test server, and removes it when dropped.
+#[cfg(test)]
+pub struct TestKey(String);
+
+#[cfg(test)]
+impl TestKey {
+    pub fn save(config: &Config, key: &str) -> Self {
+        let target = target(config).unwrap();
+        assert!(target.contains("127.0.0.1"), "only for test servers");
+        write_secret(&target, key).unwrap();
+        Self(target)
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestKey {
+    fn drop(&mut self) {
+        let _ = write_secret(&self.0, "");
     }
 }
 
@@ -182,6 +230,38 @@ mod tests {
         std::fs::write(&path, "{ broken").unwrap();
         assert!(Config::load_from(&path).is_err());
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn each_server_has_its_own_key() {
+        let name = |address: &str| {
+            let config = Config {
+                base_url: address.into(),
+                ..Config::default()
+            };
+            target(&config).ok()
+        };
+        let saved = name("https://example.com/v1").unwrap();
+        for same in [
+            " https://example.com ",
+            "https://EXAMPLE.com:443/other",
+            "https://someone@example.com/v1",
+        ] {
+            assert_eq!(name(same).as_ref(), Some(&saved), "{same}");
+        }
+        for other in [
+            "http://example.com/v1",
+            "https://example.com:8443/v1",
+            "https://api.example.com/v1",
+            "https://example.com.evil.test/v1",
+            "https://example.com@evil.test/v1",
+        ] {
+            assert_ne!(name(other).unwrap(), saved, "{other}");
+            assert_ne!(name(other).unwrap(), KEY_WITHOUT_SERVER);
+        }
+        for invalid in ["", "example.com", "ftp://example.com", "https://"] {
+            assert_eq!(name(invalid), None, "{invalid}");
+        }
     }
 
     #[test]
