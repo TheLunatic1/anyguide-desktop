@@ -20,6 +20,21 @@ use windows::core::{PCWSTR, PWSTR, w};
 
 use crate::overlay::Area;
 
+/// Prints to the terminal AnyGuide was started from. Output that is already
+/// going to a pipe or a file, as for an MCP client, is left alone. Only for
+/// the commands: the window would otherwise close with the terminal.
+pub fn use_parent_console() {
+    use windows::Win32::System::Console::{
+        ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_OUTPUT_HANDLE,
+    };
+    unsafe {
+        let output = GetStdHandle(STD_OUTPUT_HANDLE);
+        if output.is_err() || output.is_ok_and(|h| h.is_invalid()) {
+            let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+    }
+}
+
 /// Without this, coordinates are wrong on scaled displays.
 pub fn enable_dpi_awareness() {
     unsafe {

@@ -10,7 +10,9 @@ mod look;
 mod state;
 mod view;
 
+use std::cell::Cell;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -34,6 +36,10 @@ use ai::Model;
 use desktop::Signal;
 use state::{Models, Screen, Settings, State};
 
+/// The window fits its content, between these heights.
+const MIN_HEIGHT: f32 = 160.;
+const MAX_HEIGHT: f32 = 900.;
+
 /// The window's title, which other tools find it by.
 const TITLE: &str = "AnyGuide";
 
@@ -53,6 +59,8 @@ pub struct App {
     /// Values for the fields that changed outside them, set on the next draw.
     refill: bool,
     focus_goal: bool,
+    /// How tall the content was when it was last drawn.
+    fit: Rc<Cell<f32>>,
     talk: Arc<Mutex<Talk>>,
     stop: Arc<AtomicBool>,
     _subscriptions: Vec<Subscription>,
@@ -87,7 +95,6 @@ pub struct Strip {
 }
 
 pub fn run() -> Result<()> {
-    desktop::drop_own_console();
     if desktop::wake_running_copy() {
         return Ok(());
     }
@@ -102,14 +109,14 @@ pub fn run() -> Result<()> {
 }
 
 fn open(cx: &mut Gpui) {
-    let bounds = Bounds::centered(None, size(px(660.), px(560.)), cx);
+    let bounds = Bounds::centered(None, size(px(660.), px(360.)), cx);
     let options = WindowOptions {
         titlebar: Some(TitlebarOptions {
             title: Some(TITLE.into()),
             ..Default::default()
         }),
         window_bounds: Some(WindowBounds::Windowed(bounds)),
-        window_min_size: Some(size(px(420.), px(320.))),
+        window_min_size: Some(size(px(420.), px(MIN_HEIGHT))),
         ..Default::default()
     };
     cx.spawn(async move |cx| {
@@ -178,6 +185,7 @@ impl App {
     fn build(window: &mut Window, cx: &mut Gpui) -> Entity<Self> {
         gpui_kit::component::Theme::sync_system_appearance(Some(window), cx);
         let main = handle_of(window);
+        desktop::set_icon(main);
         cx.new(|cx| {
             let (ai, local, cloud) = ai::load();
             let state = State::new(welcomed(), Settings::new(ai, local, cloud));
@@ -222,6 +230,7 @@ impl App {
                 focused: true,
                 refill: true,
                 focus_goal: true,
+                fit: Rc::default(),
                 stop: Arc::default(),
                 _subscriptions: subscriptions,
             }
@@ -306,6 +315,11 @@ impl App {
     /// Fills in the fields and the list from the state. Needs the window, so
     /// it happens while drawing.
     pub(super) fn before_drawing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let fit = self.fit.get().clamp(MIN_HEIGHT, MAX_HEIGHT);
+        let now = window.viewport_size();
+        if self.fit.get() > 0. && (f32::from(now.height) - fit).abs() > 1. {
+            window.resize(size(now.width, px(fit)));
+        }
         if std::mem::take(&mut self.refill) {
             let s = &self.state;
             let values = [
@@ -610,6 +624,9 @@ impl App {
 /// without asking an AI for anything.
 #[cfg(debug_assertions)]
 fn preview(state: &mut State) {
+    if let Some(text) = std::env::var_os("ANYGUIDE_PREVIEW_TEXT") {
+        state.goal = text.to_string_lossy().into();
+    }
     let Some(goal) = std::env::var_os("ANYGUIDE_PREVIEW_STRIP") else {
         return;
     };

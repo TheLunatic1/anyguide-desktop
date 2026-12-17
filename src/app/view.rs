@@ -5,6 +5,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::select::Select;
 use gpui_kit::component::{Disableable as _, Icon, Selectable as _, Sizable as _};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, Context, FontWeight, InteractiveElement as _, IntoElement, MouseButton,
     ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _, Window,
@@ -13,7 +14,7 @@ use gpui_kit::{
 
 use super::ai::Ai;
 use super::look::{self, Colors, hsla};
-use super::state::{Job, Line, MODES, Models, Screen, Settings, State, Status};
+use super::state::{self, Job, Line, MODES, Models, Screen, Settings, State, Status};
 use super::{App, Strip};
 use crate::act::Mode;
 use crate::brain::Destination;
@@ -57,6 +58,7 @@ impl Render for App {
                 cx.stop_propagation();
             }))
             .child(screen)
+            .child(measure(self.fit.clone(), cx.weak_entity()))
     }
 }
 
@@ -135,9 +137,19 @@ impl App {
             .child(
                 div().flex_1().min_w_0().child(
                     Input::new(&self.goal)
+                        .w_full()
+                        // Arabic and Hebrew start at the right edge.
+                        .map(|input| {
+                            if state::reads_right_to_left(&self.state.goal) {
+                                input.text_right()
+                            } else {
+                                input.text_left()
+                            }
+                        })
                         .appearance(false)
                         .aria_label(hint)
-                        .text_size(px(BAR)),
+                        .text_size(px(BAR))
+                        .line_height(px(BAR * 1.6)),
                 ),
             )
             .child(
@@ -240,6 +252,7 @@ impl App {
             .flex()
             .flex_col()
             .child(bar)
+            .children(preview_text(state))
             .children(answer)
             .child(
                 div()
@@ -326,7 +339,9 @@ impl App {
                 .into_any_element(),
         )];
         if s.ai == Ai::Local {
-            let address = Input::new(&self.address).aria_label("Server address");
+            let address = Input::new(&self.address)
+                .aria_label("Server address")
+                .line_height(px(BODY * 1.6));
             rows.push(setting(c, "Server address", address.into_any_element()));
         }
         if s.takes_key() {
@@ -415,9 +430,12 @@ impl App {
                     .gap(px(8.))
                     .items_center()
                     .child(
-                        div()
-                            .flex_1()
-                            .child(Input::new(&self.key).mask_toggle().aria_label(label)),
+                        div().flex_1().child(
+                            Input::new(&self.key)
+                                .mask_toggle()
+                                .aria_label(label)
+                                .line_height(px(BODY * 1.6)),
+                        ),
                     )
                     .children(remove),
             )
@@ -444,6 +462,7 @@ impl App {
             ),
             _ => (
                 Input::new(&self.model)
+                    .line_height(px(BODY * 1.6))
                     .aria_label("Model")
                     .into_any_element(),
                 Button::new("swap-model")
@@ -752,6 +771,26 @@ fn privacy(s: &Settings) -> &'static str {
     }
 }
 
+/// Notes where the content ends, so the window can be made just that tall.
+fn measure(
+    fit: std::rc::Rc<std::cell::Cell<f32>>,
+    app: gpui_kit::WeakEntity<App>,
+) -> impl IntoElement {
+    gpui_kit::canvas(
+        move |bounds, _, cx| {
+            let end = f32::from(bounds.origin.y).round();
+            if fit.get() != end {
+                fit.set(end);
+                // Drawn again, at the new size.
+                let _ = app.update(cx, |_, cx| cx.notify());
+            }
+        },
+        |_, _, _, _| {},
+    )
+    .w_full()
+    .h(px(0.))
+}
+
 /// A label and its control, one row of the settings.
 fn setting(c: Colors, label: &'static str, control: AnyElement) -> AnyElement {
     div()
@@ -819,4 +858,21 @@ impl OnBackground for Button {
     fn when_on(self, on: bool, color: u32) -> Self {
         if on { self.bg(hsla(color)) } else { self }
     }
+}
+
+/// In debug builds, the goal as plain text too, to compare it with the field.
+#[cfg(debug_assertions)]
+fn preview_text(state: &State) -> Option<gpui_kit::Div> {
+    std::env::var_os("ANYGUIDE_PREVIEW_TEXT")?;
+    Some(
+        div()
+            .pl(px(44.))
+            .text_size(px(44.))
+            .child(state.goal.clone()),
+    )
+}
+
+#[cfg(not(debug_assertions))]
+fn preview_text(_: &State) -> Option<gpui_kit::Div> {
+    None
 }

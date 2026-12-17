@@ -12,7 +12,6 @@ use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
 };
-use windows::Win32::System::Console::{FreeConsole, GetConsoleProcessList};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -65,16 +64,6 @@ static HIDDEN: AtomicIsize = AtomicIsize::new(0);
 
 thread_local! {
     static SIGNALS: OnceCell<UnboundedSender<Signal>> = const { OnceCell::new() };
-}
-
-/// Closes the console that older versions of Windows open for this program
-/// when it is started with a double click. A terminal is left alone.
-pub fn drop_own_console() {
-    unsafe {
-        if GetConsoleProcessList(&mut [0; 2]) == 1 {
-            let _ = FreeConsole();
-        }
-    }
 }
 
 /// Brings up the copy that is already running, if there is one.
@@ -208,24 +197,49 @@ fn tray_data(hidden: HWND) -> NOTIFYICONDATAW {
     }
 }
 
-fn add_tray_icon(hidden: HWND) -> bool {
-    let side = unsafe { GetSystemMetrics(SM_CXSMICON) }.max(16);
+/// The app's mark as an icon of the given size. The caller destroys it.
+fn mark_icon(side: i32) -> Option<HICON> {
+    let side = side.max(16);
     let mut pixels = super::look::mark(side as u32);
     // Windows wants blue first.
     for p in pixels.as_chunks_mut::<4>().0 {
         p.swap(0, 2);
     }
     let mask = vec![0; (side * side) as usize];
+    unsafe { CreateIcon(None, side, side, 1, 32, mask.as_ptr(), pixels.as_ptr()) }.ok()
+}
+
+/// Puts the mark on a window's title bar and taskbar button. The icons stay
+/// for as long as the program runs.
+pub fn set_icon(window: isize) {
+    let hwnd = HWND(window as _);
+    for (kind, metric) in [(ICON_SMALL, SM_CXSMICON), (ICON_BIG, SM_CXICON)] {
+        let Some(icon) = mark_icon(unsafe { GetSystemMetrics(metric) }) else {
+            continue;
+        };
+        unsafe {
+            SendMessageW(
+                hwnd,
+                WM_SETICON,
+                Some(WPARAM(kind as usize)),
+                Some(LPARAM(icon.0 as isize)),
+            );
+        }
+    }
+}
+
+fn add_tray_icon(hidden: HWND) -> bool {
+    let side = unsafe { GetSystemMetrics(SM_CXSMICON) };
     let mut data = tray_data(hidden);
     data.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     data.uCallbackMessage = TRAY;
     for (to, from) in data.szTip.iter_mut().zip("AnyGuide".encode_utf16()) {
         *to = from;
     }
+    let Some(icon) = mark_icon(side) else {
+        return false;
+    };
     unsafe {
-        let Ok(icon) = CreateIcon(None, side, side, 1, 32, mask.as_ptr(), pixels.as_ptr()) else {
-            return false;
-        };
         data.hIcon = icon;
         let added = Shell_NotifyIconW(NIM_ADD, &data).as_bool();
         // The tray keeps its own copy.
