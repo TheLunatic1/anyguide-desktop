@@ -1,0 +1,64 @@
+﻿<!--
+  AnyGuide installer for one user. It never asks for administrator rights.
+
+  Installs to %LOCALAPPDATA%\Programs\AnyGuide and adds a Start menu shortcut.
+  Uninstalling removes only these. Maps and settings in %LOCALAPPDATA%\AnyGuide
+  and the API key in Credential Manager stay.
+
+  To start AnyGuide with Windows, install with:
+    msiexec /i AnyGuide-<version>-setup.msi STARTWITHWINDOWS=1
+
+  Built by build.ps1, which passes Version, ExePath and IconPath.
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="AnyGuide"
+           Manufacturer="AnyGuide"
+           Version="$(Version)"
+           UpgradeCode="b88e21d4-ff6d-4374-b82c-03ffe58ad078"
+           Scope="perUser"
+           Compressed="yes">
+
+    <MajorUpgrade DowngradeErrorMessage="A newer version of AnyGuide is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <Icon Id="AnyGuide.ico" SourceFile="$(IconPath)" />
+    <Property Id="ARPPRODUCTICON" Value="AnyGuide.ico" />
+    <Property Id="ARPNOMODIFY" Value="1" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/TheLunatic1/anyguide-desktop" />
+
+    <!-- Off unless set on the command line. -->
+    <Property Id="STARTWITHWINDOWS" Secure="yes" />
+
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="ProgramsFolder" Name="Programs">
+        <Directory Id="INSTALLFOLDER" Name="AnyGuide" />
+      </Directory>
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder" />
+
+    <Feature Id="Main" Title="AnyGuide">
+      <Component Id="Program" Directory="INSTALLFOLDER" Guid="4f0a6c8e-2b1d-4e7a-9c35-6d2f8a1b7e40">
+        <File Id="AnyGuideExe" Name="anyguide.exe" Source="$(ExePath)" />
+        <RemoveFolder Id="RemoveInstallFolder" On="uninstall" />
+        <RemoveFolder Id="RemoveProgramsFolder" Directory="ProgramsFolder" On="uninstall" />
+        <RegistryValue Root="HKCU" Key="Software\AnyGuide\Installer" Name="Program"
+                       Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+
+      <Component Id="StartMenuShortcut" Directory="ProgramMenuFolder">
+        <Shortcut Id="AnyGuideShortcut" Name="AnyGuide" Description="AnyGuide"
+                  Target="[INSTALLFOLDER]anyguide.exe" WorkingDirectory="INSTALLFOLDER"
+                  Icon="AnyGuide.ico" />
+        <RegistryValue Root="HKCU" Key="Software\AnyGuide\Installer" Name="Shortcut"
+                       Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+
+      <Component Id="StartWithWindows" Directory="INSTALLFOLDER" Condition="STARTWITHWINDOWS">
+        <RegistryValue Root="HKCU" Key="Software\Microsoft\Windows\CurrentVersion\Run"
+                       Name="AnyGuide" Type="string" Value="&quot;[INSTALLFOLDER]anyguide.exe&quot;"
+                       KeyPath="yes" />
+      </Component>
+    </Feature>
+  </Package>
+</Wix>
