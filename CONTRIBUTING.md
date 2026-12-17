@@ -26,6 +26,19 @@ cargo test --release --locked -- --ignored --test-threads 1
 
 When you try things by hand, use a harmless app such as Calculator. AnyGuide really does press buttons.
 
+## Building the installer
+
+Each release has two downloads: an installer (`AnyGuide-<version>-setup.msi`) and the portable program (`AnyGuide-<version>-portable.exe`), for people who prefer not to install anything. The installer is for the current user only and never asks for administrator rights. It puts AnyGuide in `%LOCALAPPDATA%\Programs\AnyGuide` and adds a Start menu shortcut. Uninstalling leaves maps, settings and the saved API key alone. `msiexec /i AnyGuide-<version>-setup.msi STARTWITHWINDOWS=1` also starts AnyGuide with Windows.
+
+To build both into `dist\`, install the [WiX Toolset](https://wixtoolset.org) 5 and run the script:
+
+```powershell
+dotnet tool install --global wix --version 5.0.2
+.\installer\build.ps1
+```
+
+The version comes from `Cargo.toml`. Pushing a tag such as `v0.2.0` runs the same script in GitHub Actions and attaches both files to a draft release.
+
 ## Guidelines
 
 - The safety rules live in `src/act.rs`, and the rules for keys in `src/input.rs`. Anything that changes another app must go through them. A change there needs a test and a clear reason.
