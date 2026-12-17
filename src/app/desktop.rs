@@ -197,16 +197,24 @@ fn tray_data(hidden: HWND) -> NOTIFYICONDATAW {
     }
 }
 
-/// The app's mark as an icon of the given size. The caller destroys it.
+/// The app's icon from the program file, at the given size. The caller
+/// destroys it.
 fn mark_icon(side: i32) -> Option<HICON> {
     let side = side.max(16);
-    let mut pixels = super::look::mark(side as u32);
-    // Windows wants blue first.
-    for p in pixels.as_chunks_mut::<4>().0 {
-        p.swap(0, 2);
+    let module = unsafe { GetModuleHandleW(None) }.ok()?;
+    // The build script stores the icon under number 1.
+    let icon = unsafe {
+        LoadImageW(
+            Some(module.into()),
+            PCWSTR(1 as _),
+            IMAGE_ICON,
+            side,
+            side,
+            LR_DEFAULTCOLOR,
+        )
     }
-    let mask = vec![0; (side * side) as usize];
-    unsafe { CreateIcon(None, side, side, 1, 32, mask.as_ptr(), pixels.as_ptr()) }.ok()
+    .ok()?;
+    Some(HICON(icon.0))
 }
 
 /// Puts the mark on a window's title bar and taskbar button. The icons stay

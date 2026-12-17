@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="assets/logo.svg" width="96" alt="AnyGuide logo" />
+
 # AnyGuide
 
 **Shows you where to click in any Windows app, or does the clicking for you. Say what you want to do in your own words, and a glowing ring points the way.**

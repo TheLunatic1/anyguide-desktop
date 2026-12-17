@@ -133,7 +133,7 @@ impl App {
             .h(px(68.))
             .pl(px(22.))
             .pr(px(14.))
-            .child(div().size(px(10.)).child(dot(10.)))
+            .child(mark(22.))
             .child(
                 div().flex_1().min_w_0().child(
                     Input::new(&self.goal)
@@ -282,6 +282,7 @@ impl App {
                     .accessibility_label("Back")
                     .on_click(cx.listener(|app, _, _, cx| app.show(Screen::Home, cx))),
             )
+            .child(mark(20.))
             .child(strong("Settings").text_size(px(18.)));
 
         let note = s.note.as_ref().map(|note| {
@@ -667,7 +668,7 @@ fn strip(job: &Job, hotkey: Option<&str>, c: Colors, app: &gpui_kit::Entity<App>
         .on_mouse_down(MouseButton::Left, move |_, _, cx| {
             drag.read(cx).drag_strip()
         })
-        .child(div().w(px(18.)).flex().justify_center().child(dot(10.)))
+        .child(mark(18.))
         .child(
             div()
                 .id("words")
@@ -837,17 +838,26 @@ fn dot(side: f32) -> gpui_kit::Div {
         .bg(hsla(look::AMBER))
 }
 
-/// The app's mark: a ring around a dot.
+/// The app's logo: a dark ring around a dot on an amber tile.
 fn mark(side: f32) -> gpui_kit::Div {
     div()
         .size(px(side))
         .flex()
         .items_center()
         .justify_center()
-        .rounded_full()
-        .border(px(side * 0.15))
-        .border_color(hsla(look::AMBER))
-        .child(dot(side * 0.32))
+        .rounded(px(side * 0.24))
+        .bg(hsla(look::AMBER))
+        .child(
+            div()
+                .size(px(side * 0.66))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded_full()
+                .border(px(side * 0.11))
+                .border_color(hsla(0x1b1d21))
+                .child(div().size(px(side * 0.2)).rounded_full().bg(hsla(0x1b1d21))),
+        )
 }
 
 trait OnBackground {
