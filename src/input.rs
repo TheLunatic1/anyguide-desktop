@@ -9,37 +9,79 @@ use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-/// Shortcuts that only move around, copy or search. Anything not listed needs
-/// approval, because an unknown shortcut might delete, send or close.
-const HARMLESS: &[&str] = &[
-    "Tab",
-    "Shift+Tab",
-    "Up",
-    "Down",
-    "Left",
-    "Right",
-    "Home",
-    "End",
-    "PageUp",
-    "PageDown",
-    "Ctrl+Home",
-    "Ctrl+End",
-    "Ctrl+Tab",
-    "Ctrl+Shift+Tab",
-    "Ctrl+A",
-    "Ctrl+C",
-    "Ctrl+F",
+/// Shortcuts that only move around, copy or search, as long as the cursor is
+/// in the right kind of control. Anything not listed needs approval, because
+/// an unknown shortcut might delete, send or close.
+const HARMLESS: &[(&str, Effect)] = &[
+    ("Tab", Effect::NextControl),
+    ("Shift+Tab", Effect::NextControl),
+    ("Up", Effect::Moves),
+    ("Down", Effect::Moves),
+    ("Left", Effect::Moves),
+    ("Right", Effect::Moves),
+    ("Home", Effect::Moves),
+    ("End", Effect::Moves),
+    ("PageUp", Effect::Moves),
+    ("PageDown", Effect::Moves),
+    ("Ctrl+Home", Effect::Moves),
+    ("Ctrl+End", Effect::Moves),
+    ("Ctrl+A", Effect::Moves),
+    ("Ctrl+Tab", Effect::Elsewhere),
+    ("Ctrl+Shift+Tab", Effect::Elsewhere),
+    ("Ctrl+F", Effect::Elsewhere),
+    ("Ctrl+C", Effect::Copies),
 ];
 
-/// Here Ctrl+C stops the running program and the arrows recall old commands.
+/// What a harmless shortcut does, which decides where it really is harmless.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Effect {
+    /// Moves the cursor or the selection inside the control.
+    Moves,
+    /// Moves to the next control. In a document it writes a tab instead.
+    NextControl,
+    /// Switches tabs or opens the search box.
+    Elsewhere,
+    /// Copies what is selected. With nothing selected, a terminal takes it as
+    /// "stop the running program".
+    Copies,
+}
+
+/// Where moving around only moves: text, lists, trees, tables, menus and tabs.
+const TEXTS: &[&str] = &["Document", "Edit"];
+const LISTS: &[&str] = &[
+    "DataGrid", "DataItem", "List", "ListItem", "Menu", "MenuBar", "MenuItem", "TabItem", "Table",
+    "Tree", "TreeItem",
+];
+
+/// Controls that keys leave alone, apart from the ones that change them.
+const SIMPLE: &[&str] = &["Button", "CheckBox", "Hyperlink", "SplitButton"];
+
+/// Where an arrow key sets a value: the next option, volume, amount or choice.
+const VALUES: &[&str] = &["ComboBox", "RadioButton", "Slider", "Spinner"];
+
+/// Here every key is a command. Most terminals are caught by what has the
+/// cursor, see `Focus`; this is for the ones that say they are plain text.
 const TERMINALS: &[&str] = &[
+    "alacritty.exe",
     "cmd.exe",
     "conhost.exe",
+    "mintty.exe",
     "openconsole.exe",
     "powershell.exe",
     "pwsh.exe",
+    "wezterm-gui.exe",
     "windowsterminal.exe",
+    "wsl.exe",
 ];
+
+/// The control that has the cursor, which is what a key really acts on.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Focus {
+    pub kind: String,
+    /// What it is part of: the box of a combo box is an Edit of its own.
+    pub parent: String,
+    pub has_selected_text: bool,
+}
 
 const NAMED_KEYS: &[(&str, VIRTUAL_KEY)] = &[
     ("Tab", VK_TAB),
@@ -102,8 +144,34 @@ impl Keys {
         })
     }
 
-    pub fn harmless_in(&self, program: &str) -> bool {
-        !TERMINALS.contains(&program) && HARMLESS.contains(&self.to_string().as_str())
+    /// Whether these keys can be pressed without asking. `focus` is the
+    /// control with the cursor, or nothing if the app does not say; then the
+    /// answer is no, as it is for anything that draws itself, such as a game
+    /// or most terminals.
+    pub fn harmless_in(&self, program: &str, focus: Option<&Focus>) -> bool {
+        let name = self.to_string();
+        let Some((_, effect)) = HARMLESS.iter().find(|(keys, _)| *keys == name) else {
+            return false;
+        };
+        let Some(focus) = focus else {
+            return false;
+        };
+        if TERMINALS.contains(&program) {
+            return false;
+        }
+        let kind = focus.kind.as_str();
+        // An arrow key in the text box of a combo box picks the next choice.
+        let text = TEXTS.contains(&kind) && !VALUES.contains(&focus.parent.as_str());
+        let list = LISTS.contains(&kind);
+        let simple = SIMPLE.contains(&kind);
+        match effect {
+            Effect::Moves => text || list,
+            Effect::NextControl => {
+                kind != "Document" && (text || list || simple || VALUES.contains(&kind))
+            }
+            Effect::Elsewhere => text || list || simple,
+            Effect::Copies => list || (text && focus.has_selected_text),
+        }
     }
 
     /// Anything else could change or copy what is in a password field.
@@ -381,16 +449,29 @@ mod tests {
 
     #[test]
     fn every_harmless_shortcut_can_be_typed() {
-        for text in HARMLESS {
+        for (text, _) in HARMLESS {
             assert_eq!(name(text), *text);
         }
     }
 
+    fn focus(kind: &str) -> Focus {
+        Focus {
+            kind: kind.into(),
+            parent: "Pane".into(),
+            has_selected_text: false,
+        }
+    }
+
+    fn harmless(keys: &str, focus: &Focus) -> bool {
+        let keys = Keys::parse(keys).unwrap();
+        keys.harmless_in("demo.exe", Some(focus))
+    }
+
     #[test]
     fn only_listed_keys_are_harmless() {
-        let harmless = |text| Keys::parse(text).unwrap().harmless_in("demo.exe");
-        for text in ["Tab", "down", "ctrl+c", "Ctrl+F"] {
-            assert!(harmless(text), "{text} should be free");
+        let field = focus("Edit");
+        for text in ["Tab", "down", "Ctrl+F", "ctrl+a"] {
+            assert!(harmless(text, &field), "{text} should be free");
         }
         for text in [
             "Enter",
@@ -407,14 +488,88 @@ mod tests {
             "Ctrl+Alt+C",
             "A",
         ] {
-            assert!(!harmless(text), "{text} should need approval");
+            for kind in ["Edit", "ListItem", "Button"] {
+                assert!(!harmless(text, &focus(kind)), "{text} should need approval");
+            }
         }
     }
 
     #[test]
-    fn nothing_is_harmless_in_a_terminal() {
-        let keys = Keys::parse("Ctrl+C").unwrap();
-        assert!(!keys.harmless_in("windowsterminal.exe"));
+    fn keys_that_would_change_a_value_need_approval() {
+        for kind in ["RadioButton", "Slider", "Spinner", "ComboBox"] {
+            for keys in ["Up", "Down", "Left", "Right", "Home", "End", "PageDown"] {
+                assert!(!harmless(keys, &focus(kind)), "{keys} on {kind}");
+            }
+            // Leaving it changes nothing.
+            assert!(harmless("Tab", &focus(kind)), "{kind}");
+        }
+        let mut box_of_combo = focus("Edit");
+        box_of_combo.parent = "ComboBox".into();
+        assert!(!harmless("Down", &box_of_combo));
+        let mut box_of_spinner = focus("Edit");
+        box_of_spinner.parent = "Spinner".into();
+        assert!(!harmless("Up", &box_of_spinner));
+    }
+
+    #[test]
+    fn arrows_from_a_button_may_land_on_an_option() {
+        // In a dialog the arrow keys walk on to the next control, and
+        // arriving at a radio button selects it.
+        for kind in ["Button", "CheckBox", "Group"] {
+            assert!(!harmless("Down", &focus(kind)), "{kind}");
+        }
+    }
+
+    #[test]
+    fn unknown_focus_needs_approval() {
+        for (keys, _) in HARMLESS {
+            let keys = Keys::parse(keys).unwrap();
+            assert!(!keys.harmless_in("demo.exe", None), "{keys}");
+            // What games, canvases and most terminals report.
+            for kind in ["Pane", "Custom", "Window", "Text", "Group", ""] {
+                let drawn = focus(kind);
+                assert!(!keys.harmless_in("demo.exe", Some(&drawn)), "{keys} {kind}");
+            }
+        }
+    }
+
+    #[test]
+    fn tab_in_a_document_writes_a_tab() {
+        assert!(!harmless("Tab", &focus("Document")));
+        assert!(harmless("Down", &focus("Document")));
+        assert!(harmless("Ctrl+Tab", &focus("Document")));
+    }
+
+    #[test]
+    fn copying_is_free_only_with_something_selected() {
+        // With nothing selected, Ctrl+C stops the program in any terminal,
+        // whatever it is called and wherever it is embedded.
+        let mut text = focus("Document");
+        assert!(!harmless("Ctrl+C", &text));
+        text.has_selected_text = true;
+        assert!(harmless("Ctrl+C", &text));
+        assert!(harmless("Ctrl+C", &focus("ListItem")));
+        assert!(!harmless("Ctrl+C", &focus("Button")));
+    }
+
+    #[test]
+    fn nothing_is_harmless_in_a_known_terminal() {
+        let mut text = focus("Document");
+        text.has_selected_text = true;
+        for program in [
+            "windowsterminal.exe",
+            "wsl.exe",
+            "mintty.exe",
+            "alacritty.exe",
+        ] {
+            for (keys, _) in HARMLESS {
+                let keys = Keys::parse(keys).unwrap();
+                assert!(
+                    !keys.harmless_in(program, Some(&text)),
+                    "{keys} in {program}"
+                );
+            }
+        }
     }
 
     #[test]

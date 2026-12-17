@@ -7,14 +7,14 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
-use uiautomation::patterns::UIScrollPattern;
+use uiautomation::patterns::{UIScrollPattern, UITextPattern};
 use uiautomation::types::{Rect, ScrollAmount, TreeScope, UIProperty};
 use uiautomation::variants::Variant;
 use uiautomation::{UIAutomation, UIElement};
 use windows::Win32::Foundation::HWND;
 
 use crate::act::{self, Action, Direction, Mode, Stop, Way};
-use crate::input::{self, Keys, Mouse};
+use crate::input::{self, Focus, Keys, Mouse};
 use crate::overlay::{self, Area, Outcome};
 use crate::spots::{self, Spot};
 use crate::store::{self, App};
@@ -162,6 +162,15 @@ enum Source {
     Picture(Spot),
 }
 
+/// Whether reading may change what is on screen.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Show {
+    /// Brings the window to the front if it cannot be read otherwise.
+    IfNeeded,
+    /// Only looks. A minimized window then has nothing to read.
+    Never,
+}
+
 /// What is in a window, with a note when a picture had to be read.
 pub struct Contents {
     pub found: Vec<Found>,
@@ -302,7 +311,7 @@ impl Ui {
         stop.check()?;
         // Too slow and too intrusive to repeat, so only one look at the end.
         if let Ok(window) = self.find_window(window)
-            && let Ok(contents) = self.read(&window, Some(target))
+            && let Ok(contents) = self.read(&window, Some(target), Show::Never)
         {
             let mut found = rank(contents.found, target);
             found.retain(|f| f.control.score(target) >= search::CONFIDENT);
@@ -318,8 +327,8 @@ impl Ui {
 
     /// What is in the window now. A picture is read only if the app says almost
     /// nothing, or nothing that answers the query.
-    pub fn read(&self, window: &Window, query: Option<&str>) -> Result<Contents> {
-        let mut found = self.scan_in_front(window)?;
+    pub fn read(&self, window: &Window, query: Option<&str>, show: Show) -> Result<Contents> {
+        let mut found = self.scan_shown(window, show)?;
         let answered = query.is_none_or(|q| {
             let mut scores = found.iter().map(|f| f.control.score(q));
             scores.any(|score| score >= search::CONFIDENT)
@@ -327,7 +336,7 @@ impl Ui {
         if answered && !is_nearly_empty(&found) {
             return Ok(Contents { found, note: None });
         }
-        let note = match self.read_picture(window) {
+        let note = match self.read_picture(window, show) {
             Ok(text) => {
                 found.extend(text.spots.into_iter().map(Found::from));
                 text.note
@@ -339,20 +348,22 @@ impl Ui {
         Ok(Contents { found, note })
     }
 
-    /// A minimized window lists nothing, so this opens it and looks again.
-    fn scan_in_front(&self, window: &Window) -> Result<Vec<Found>> {
+    /// A minimized window lists nothing, so this may open it and look again.
+    fn scan_shown(&self, window: &Window, show: Show) -> Result<Vec<Found>> {
         let found = self.scan(window)?;
-        if !is_nearly_empty(&found) {
+        if show == Show::Never || !is_nearly_empty(&found) {
             return Ok(found);
         }
         input::bring_to_front(input::active_part(window.handle()?));
         self.scan(window)
     }
 
-    fn read_picture(&self, window: &Window) -> Result<spots::Reading> {
-        // Minimized windows have no picture.
+    /// A picture shows a window even behind others, but not a minimized one.
+    fn read_picture(&self, window: &Window, show: Show) -> Result<spots::Reading> {
         let part = input::active_part(window.handle()?);
-        input::bring_to_front(part);
+        if show == Show::IfNeeded {
+            input::bring_to_front(part);
+        }
         spots::read(part)
     }
 
@@ -508,7 +519,13 @@ impl Ui {
             "press the keys {keys} in \"{}\"",
             system::window_title(handle)
         );
-        let needs_approval = mode != Mode::Do || !keys.harmless_in(&window.exe);
+        // What a key does depends on where the cursor is, and that is only
+        // known for the window in front.
+        let harmless = |ui: &Self| {
+            let focus = input::bring_to_front(handle).then(|| ui.focus()).flatten();
+            keys.harmless_in(&window.exe, focus.as_ref())
+        };
+        let needs_approval = mode != Mode::Do || !harmless(self);
         stop.permit(needs_approval, || {
             act::ask(&format!("AnyGuide wants to {what}"))
         })?;
@@ -521,11 +538,38 @@ impl Ui {
         if !keys.safe_in_password_field() && self.in_password_field() {
             bail!("the cursor may be in a password field; ask the person to press {keys}");
         }
+        // The cursor may have moved during the warning.
+        if !needs_approval && !harmless(self) {
+            bail!(
+                "the cursor moved to another control, so no keys were sent; read the window again"
+            );
+        }
         stop.check()?;
         input::press_keys(handle, keys)?;
         Ok(format!(
             "done: pressed {keys}. Read the window again to check the result"
         ))
+    }
+
+    /// The control that has the cursor, if the app says.
+    fn focus(&self) -> Option<Focus> {
+        let element = self.automation.get_focused_element().ok()?;
+        let kind = |e: &UIElement| e.get_control_type().map(|k| format!("{k:?}"));
+        let walker = self.automation.get_control_view_walker().ok()?;
+        let parent = walker.get_parent(&element).and_then(|p| kind(&p));
+        let selection = element
+            .get_pattern::<UITextPattern>()
+            .and_then(|p| p.get_selection());
+        let has_selected_text = selection.is_ok_and(|ranges| {
+            let mut texts = ranges.iter().map(|range| range.get_text(1));
+            texts.any(|text| text.is_ok_and(|t| !t.is_empty()))
+        });
+        Some(Focus {
+            kind: kind(&element).ok()?,
+            // Without a parent it cannot be part of a combo box.
+            parent: parent.unwrap_or_default(),
+            has_selected_text,
+        })
     }
 
     /// Also true when the app does not say.
@@ -564,17 +608,17 @@ impl Ui {
 
     fn pick(&self, window: &Window, target: &str, id: Option<&str>) -> Result<Found> {
         if id.is_some_and(spots::is_spot_id) {
-            let spots = self.read_picture(window)?.spots;
+            let spots = self.read_picture(window, Show::IfNeeded)?.spots;
             return choose(spots.into_iter().map(Found::from).collect(), target, id);
         }
-        let found = self.scan_in_front(window)?;
+        let found = self.scan_shown(window, Show::IfNeeded)?;
         let known = found
             .iter()
             .any(|f| f.control.score(target) >= search::CONFIDENT);
         if known || id.is_some() {
             return choose(found, target, id);
         }
-        let text = self.read_picture(window);
+        let text = self.read_picture(window, Show::IfNeeded);
         let text =
             text.with_context(|| format!("no control in this window matches \"{target}\""))?;
         if text.spots.is_empty() {
