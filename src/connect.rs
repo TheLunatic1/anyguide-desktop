@@ -29,6 +29,8 @@ enum Format {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum App {
     Antigravity,
+    ClaudeCode,
+    ClaudeDesktop,
     Codex,
     Cursor,
     GeminiCli,
@@ -37,8 +39,10 @@ pub enum App {
     Windsurf,
 }
 
-pub const APPS: [App; 7] = [
+pub const APPS: [App; 9] = [
     App::Antigravity,
+    App::ClaudeCode,
+    App::ClaudeDesktop,
     App::Codex,
     App::Cursor,
     App::GeminiCli,
@@ -62,6 +66,7 @@ pub enum Status {
 pub struct Places {
     home: PathBuf,
     roaming: PathBuf,
+    local: PathBuf,
 }
 
 impl Places {
@@ -75,6 +80,7 @@ impl Places {
         Ok(Self {
             home: folder("USERPROFILE")?,
             roaming: folder("APPDATA")?,
+            local: folder("LOCALAPPDATA")?,
         })
     }
 }
@@ -83,6 +89,8 @@ impl App {
     pub fn name(self) -> &'static str {
         match self {
             Self::Antigravity => "Antigravity",
+            Self::ClaudeCode => "Claude Code",
+            Self::ClaudeDesktop => "Claude Desktop",
             Self::Codex => "Codex",
             Self::Cursor => "Cursor",
             Self::GeminiCli => "Gemini CLI",
@@ -110,6 +118,27 @@ impl App {
                     old
                 };
                 beside(folder.join("mcp_config.json"))
+            }
+            // Right in the person's folder, so only the file counts.
+            Self::ClaudeCode => {
+                let file = home.join(".claude.json");
+                let there = file.is_file();
+                (file, there)
+            }
+            Self::ClaudeDesktop => {
+                let name = "Claude/claude_desktop_config.json";
+                let usual = at.roaming.join(name);
+                // Windows gives the Microsoft Store version a copy of its own,
+                // which hides the usual file as soon as it exists.
+                let packages = at.local.join("Packages");
+                let store = packages.join("Claude_pzs8sxrjxfjjc/LocalCache/Roaming");
+                let store = store.join(name);
+                let only_store = !usual.is_file() && store.parent().is_some_and(Path::is_dir);
+                beside(if store.is_file() || only_store {
+                    store
+                } else {
+                    usual
+                })
             }
             Self::Codex => beside(home.join(".codex/config.toml")),
             Self::Cursor => beside(home.join(".cursor/mcp.json")),
@@ -403,6 +432,7 @@ mod tests {
             Places {
                 home: self.0.join("home"),
                 roaming: self.0.join("roaming"),
+                local: self.0.join("local"),
             }
         }
 
@@ -461,6 +491,41 @@ mod tests {
         let now: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
         // The order too.
         assert_eq!(now.to_string(), old);
+    }
+
+    #[test]
+    fn the_store_version_gets_the_file_that_it_reads() {
+        let pc = Folder::new();
+        let at = pc.places();
+        let file = || App::ClaudeDesktop.file(&at).0;
+        let usual = pc.install(App::ClaudeDesktop, "{}");
+        let store = at
+            .local
+            .join("Packages/Claude_pzs8sxrjxfjjc/LocalCache/Roaming/Claude");
+        fs::create_dir_all(&store).unwrap();
+        // A new file there would hide the settings in the usual one.
+        assert_eq!(file(), usual);
+        let store = store.join("claude_desktop_config.json");
+        fs::write(&store, "{}").unwrap();
+        assert_eq!(file(), store);
+        fs::remove_file(&store).unwrap();
+        fs::remove_file(&usual).unwrap();
+        assert_eq!(file(), store);
+    }
+
+    #[test]
+    fn numbers_stay_exactly_the_same() {
+        let pc = Folder::new();
+        let old = r#"{"cost":0.30000000000000004,"tiny":5e-324,"id":18446744073709551615}"#;
+        let file = pc.install(App::ClaudeCode, old);
+        App::ClaudeCode
+            .connect(&pc.places(), exe(), Mode::Teach)
+            .unwrap();
+        let now: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+        assert!(
+            now.to_string().starts_with(old.trim_end_matches('}')),
+            "{now}"
+        );
     }
 
     #[test]
