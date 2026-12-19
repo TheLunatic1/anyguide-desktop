@@ -1,34 +1,116 @@
 name: Release
 
+# Nothing to do by hand. When a push to main has a version in Cargo.toml that
+# has no tag yet:
+#
+#   prepare  reads the version, and its text in RELEASE_NOTES.md
+#   ci       runs all of ci.yml for that commit
+#   build    builds both files, then installs, starts and uninstalls the program
+#   publish  runs only if everything above passed: checks the files, uploads
+#            them to a draft, creates the tag, and then makes the release public
+#
+# So a failed run leaves no tag and nothing public, and the next push tries
+# again. A published release is never changed. "Run workflow" does the same,
+# and also finishes a release that failed after its tag was made.
+
 on:
   push:
-    tags: ['v*']
+    branches: [main]
+  workflow_dispatch:
 
-permissions:
-  contents: read
+permissions: {}
+
+# One release at a time, never cancelled half-way.
+concurrency:
+  group: release
+  cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  release:
-    name: Build installer and portable program
-    runs-on: windows-latest
-    timeout-minutes: 60
+  prepare:
+    name: Is there a new version?
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
     permissions:
-      contents: write
+      contents: read
+    outputs:
+      release: ${{ steps.look.outputs.release }}
+      version: ${{ steps.look.outputs.version }}
+      sha: ${{ steps.look.outputs.sha }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
 
-      - name: Check that the tag is the version in Cargo.toml
-        shell: pwsh
+      - name: Look at the version, its tag and its notes
+        id: look
+        shell: bash
         env:
-          TAG: ${{ github.ref_name }}
-        run: if (-not (Select-String Cargo.toml -Pattern "^version = `"$([regex]::Escape($env:TAG.Substring(1)))`"" -Quiet)) { throw "$env:TAG is not the version in Cargo.toml" }
+          EVENT: ${{ github.event_name }}
+          HEAD_SHA: ${{ github.sha }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          skip() { echo "::notice::$1"; echo "release=false" >> "$GITHUB_OUTPUT"; exit 0; }
+          die() { echo "::error::$1"; exit 1; }
 
+          version="$(sed -n 's/^version = "\(.*\)"\r\{0,1\}$/\1/p' Cargo.toml | head -n 1)"
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "The version in Cargo.toml must look like 1.2.3, not '$version'."
+          tag="v$version"
+
+          sha="$HEAD_SHA"
+          if tagged="$(git rev-parse -q --verify "refs/tags/$tag^{commit}")"; then
+            [ "$EVENT" != push ] || skip "$tag is already released. Nothing to do."
+            sha="$tagged"
+            git checkout -q "$sha"
+          fi
+
+          code="$(curl -sS -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $GH_TOKEN" \
+            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/releases/tags/$tag")"
+          case "$code" in
+            404) ;;
+            200) skip "$tag is already published. Nothing to do." ;;
+            *) die "Could not tell if $tag is published (HTTP $code)." ;;
+          esac
+
+          bash .github/release-notes.sh "$version" > /dev/null || die "RELEASE_NOTES.md needs a section that starts with '## $tag'."
+
+          printf 'release=true\nversion=%s\nsha=%s\n' "$version" "$sha" >> "$GITHUB_OUTPUT"
+          echo "::notice::Releasing $tag from $sha"
+
+  ci:
+    name: CI
+    needs: prepare
+    if: needs.prepare.outputs.release == 'true'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci.yml
+    with:
+      ref: ${{ needs.prepare.outputs.sha }}
+
+  build:
+    name: Build and try the installer
+    needs: prepare
+    if: needs.prepare.outputs.release == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+          persist-credentials: false
+
+      # No build cache here: released files come only from the code itself.
       - name: Install Rust
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master (2026-12-10)
         with:
@@ -41,9 +123,92 @@ jobs:
         shell: pwsh
         run: ./installer/build.ps1
 
-      - name: Create draft release
+      - name: Install, start and uninstall
         shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.ref_name }}
-        run: gh release create $env:TAG (Get-ChildItem dist/AnyGuide-*) LICENSE NOTICE THIRD-PARTY-NOTICES.md --draft --title "AnyGuide $env:TAG" --notes-file RELEASE_NOTES.md --repo $env:GITHUB_REPOSITORY
+        run: ./installer/test.ps1 -Version $env:VERSION
+
+      - name: Hand the files over
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: release
+          path: dist/AnyGuide-*
+          if-no-files-found: error
+          retention-days: 3
+          compression-level: 0
+
+  publish:
+    name: Publish
+    needs: [prepare, ci, build]
+    if: needs.prepare.outputs.release == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # The only job that may change the repository. It builds nothing.
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      VERSION: ${{ needs.prepare.outputs.version }}
+      TAG: v${{ needs.prepare.outputs.version }}
+      SHA: ${{ needs.prepare.outputs.sha }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Get the files
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: release
+          path: files
+
+      - name: Check the files
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd files
+          want="$(printf '%s\n' "AnyGuide-$VERSION-portable.exe" "AnyGuide-$VERSION-setup.msi")"
+          have="$(find . -type f -size +1M | sed 's|^\./||' | LC_ALL=C sort)"
+          if [ "$want" != "$have" ] || [ "$(find . -type f | wc -l)" -ne 2 ]; then
+            echo "::error::These are not the expected files:"; ls -la; exit 1
+          fi
+          sha256sum AnyGuide-* | tee SHA256SUMS.txt
+          cp ../LICENSE ../NOTICE ../THIRD-PARTY-NOTICES.md .
+
+      - name: Upload a draft, create the tag, publish
+        shell: bash
+        run: |
+          set -euo pipefail
+          releases() {
+            gh api --paginate "repos/$GH_REPO/releases?per_page=100" --jq '.[] | [.id, .draft, .tag_name] | @tsv' \
+              | awk -F '\t' -v tag="$TAG" '$3 == tag { print $1, $2 }'
+          }
+
+          # A draft can only be left over from a failed run. Anything public stays.
+          old="$(releases)"
+          while read -r id draft; do
+            [ -n "$id" ] || continue
+            if [ "$draft" != true ]; then echo "::error::$TAG is already published."; exit 1; fi
+            gh api -X DELETE "repos/$GH_REPO/releases/$id"
+          done <<< "$old"
+
+          bash .github/release-notes.sh "$VERSION" > "$RUNNER_TEMP/notes.md"
+          gh release create "$TAG" --draft --target "$SHA" --title "AnyGuide $VERSION" --notes-file "$RUNNER_TEMP/notes.md" files/*
+
+          id="$(releases | awk '$2 == "true" { print $1 }')"
+          [[ "$id" =~ ^[0-9]+$ ]] || { echo "::error::Expected one draft for $TAG, found '$id'."; exit 1; }
+          gh api --paginate "repos/$GH_REPO/releases/$id/assets?per_page=100" --jq '.[] | select(.state == "uploaded") | "\(.size) \(.name)"' | LC_ALL=C sort > "$RUNNER_TEMP/there"
+          find files -type f -printf '%s %f\n' | LC_ALL=C sort > "$RUNNER_TEMP/here"
+          diff -u "$RUNNER_TEMP/here" "$RUNNER_TEMP/there" || { echo "::error::The draft does not hold the right files. It stays a draft."; exit 1; }
+
+          # An existing tag is never moved.
+          git fetch -q --tags origin
+          if tagged="$(git rev-parse -q --verify "refs/tags/$TAG^{commit}")"; then
+            [ "$tagged" = "$SHA" ] || { echo "::error::$TAG points at $tagged, not at $SHA."; exit 1; }
+          else
+            gh api -X POST "repos/$GH_REPO/git/refs" -f "ref=refs/tags/$TAG" -f "sha=$SHA" --silent
+          fi
+          gh api -X PATCH "repos/$GH_REPO/releases/$id" -F draft=false -f make_latest=true --jq '"Published " + .html_url'

@@ -4,13 +4,21 @@ on:
   push:
     branches: [main]
   pull_request:
+  # release.yml runs this for the commit it is about to release.
+  workflow_call:
+    inputs:
+      ref:
+        description: The commit to check
+        type: string
+        required: true
 
 permissions:
   contents: read
 
-# A newer push to a pull request replaces the older run.
+# A newer push to a pull request replaces the older run. A release has a group
+# of its own, so that it and the push that started it do not stop each other.
 concurrency:
-  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  group: ci-${{ inputs.ref && 'release-' }}${{ github.event_name == 'pull_request' && github.ref || inputs.ref || github.sha }}
   cancel-in-progress: true
 
 env:
@@ -25,6 +33,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.ref }}
           persist-credentials: false
 
       - name: Install Rust
@@ -57,6 +66,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.ref }}
           persist-credentials: false
 
       - name: Install
@@ -81,6 +91,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.ref }}
           persist-credentials: false
 
       - name: Check dependencies

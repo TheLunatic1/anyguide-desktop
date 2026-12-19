@@ -37,7 +37,16 @@ dotnet tool install --global wix --version 5.0.2
 .\installer\build.ps1
 ```
 
-The version comes from `Cargo.toml`. Pushing a tag such as `v0.2.0` runs the same script in GitHub Actions and attaches both files to a draft release.
+The version comes from `Cargo.toml`.
+
+## Releasing
+
+There is nothing to do by hand on GitHub. In one push to `main`:
+
+1. Set the new `version` in `Cargo.toml`, and run `cargo check` so that `Cargo.lock` follows.
+2. In `RELEASE_NOTES.md`, rename `## Unreleased` to the version, such as `## v0.2.0`.
+
+GitHub then runs all checks, builds both files, tries the installer, creates the tag and publishes the release. If anything fails, nothing is published, and the next push tries again. A push that does not change the version releases nothing.
 
 ## Guidelines
 
@@ -51,7 +60,8 @@ The version comes from `Cargo.toml`. Pushing a tag such as `v0.2.0` runs the sam
 - When in doubt, do not save it in a map. The rules are in `src/store.rs`.
 - Do not add OpenSSL, `aws-lc`, `cmake` or `nasm-rs`. `deny.toml` rejects them.
 - Update `README.md` and `docs/MCP.md` when behaviour changes. Say what the code does today, not what is planned.
-- Do not change the `version` in `Cargo.toml`.
+- Do not change the `version` in `Cargo.toml` in a pull request: a new version on `main` is published.
+- Add a line under `## Unreleased` in `RELEASE_NOTES.md` for anything people will notice.
 - Report security problems privately. See [SECURITY.md](SECURITY.md).
 
 ## Licence
