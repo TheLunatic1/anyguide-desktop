@@ -16,9 +16,10 @@ use uiautomation::patterns::{
     UITogglePattern, UIValuePattern,
 };
 use uiautomation::types::ExpandCollapseState;
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
-    IDYES, MB_DEFBUTTON2, MB_ICONWARNING, MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO, MessageBoxW,
+    GetDlgCtrlID, GetParent, IDYES, LBN_SELCHANGE, MB_DEFBUTTON2, MB_ICONWARNING, MB_SETFOREGROUND,
+    MB_TOPMOST, MB_YESNO, MessageBoxW, PostMessageW, WM_COMMAND,
 };
 use windows::core::{HSTRING, w};
 
@@ -198,9 +199,23 @@ pub struct Stop {
     /// question too many costs less than one too few. It lasts as long as the
     /// `Stop` does, so whoever holds one must keep it instead of making a new one.
     ask_next: bool,
+    /// An AI agent is connected that asks the person itself, so only the
+    /// question after a stop is asked here.
+    agent_asks: bool,
 }
 
 impl Stop {
+    /// Leaves the questions to the agent, so the person does not answer each
+    /// one twice. Only for an agent that came in over MCP: the AI inside the
+    /// app has nobody else to ask for it.
+    pub fn leave_questions_to_agent(&mut self) {
+        self.agent_asks = true;
+    }
+
+    pub fn agent_asks(&self) -> bool {
+        self.agent_asks
+    }
+
     pub fn listen_to(&mut self, button: Arc<AtomicBool>) {
         // A stop that nobody has acted on yet must not get lost.
         self.ask_next |= self.requested();
@@ -229,7 +244,7 @@ impl Stop {
     /// The gate every action passes. After a stop even a harmless one has to ask.
     pub fn permit(&mut self, needs_approval: bool, ask: impl FnOnce() -> bool) -> Result<()> {
         self.check()?;
-        if self.ask_next || needs_approval {
+        if self.ask_next || (needs_approval && !self.agent_asks) {
             let allowed = ask();
             // Stop may have been pressed while the question was open.
             self.check()?;
@@ -303,7 +318,13 @@ fn press(window: HWND, element: &UIElement, way: Way) -> Result<()> {
     let done = match way {
         Way::Select => element
             .get_pattern::<UISelectionItemPattern>()
-            .and_then(|p| p.select()),
+            .and_then(|p| {
+                p.select()?;
+                if let Ok(list) = p.get_selection_container() {
+                    tell_about_selection(&list);
+                }
+                Ok(())
+            }),
         Way::Invoke => element
             .get_pattern::<UIInvokePattern>()
             .and_then(|p| p.invoke()),
@@ -316,6 +337,28 @@ fn press(window: HWND, element: &UIElement, way: Way) -> Result<()> {
         Way::Mouse => return mouse(window, element, Mouse::Click),
     };
     done.context("the control did not respond")
+}
+
+/// An old-style list box shows the new selection but does not tell its program,
+/// which then does nothing. A real click does tell it, so this does the same.
+fn tell_about_selection(list: &UIElement) {
+    let class = list.get_classname().unwrap_or_default().to_lowercase();
+    let Ok(handle) = list.get_native_window_handle() else {
+        return;
+    };
+    let list: HWND = handle.into();
+    if !class.contains("listbox") || list.is_invalid() {
+        return;
+    }
+    unsafe {
+        let Ok(parent) = GetParent(list) else {
+            return;
+        };
+        let id = GetDlgCtrlID(list) as usize & 0xFFFF;
+        let what = WPARAM(id | (LBN_SELCHANGE as usize) << 16);
+        // Posted, so a program that hangs cannot hold this one up.
+        let _ = PostMessageW(Some(parent), WM_COMMAND, what, LPARAM(list.0 as isize));
+    }
 }
 
 /// Whether typing here would replace something.
@@ -623,6 +666,21 @@ mod tests {
     #[test]
     fn a_no_stops_the_action() {
         assert!(Stop::default().permit(true, || false).is_err());
+    }
+
+    #[test]
+    fn an_agent_that_asks_itself_is_only_questioned_after_a_stop() {
+        let (mut stop, button) = with_button();
+        stop.leave_questions_to_agent();
+        assert!(stop.permit(true, || panic!("asked twice")).is_ok());
+        // Stop was pressed at the PC, not in the agent, so it is asked here.
+        button.store(true, Ordering::SeqCst);
+        assert!(stop.permit(true, || panic!("stopped")).is_err());
+        button.store(false, Ordering::SeqCst);
+        stop.stopped();
+        assert!(stop.permit(true, || false).is_err());
+        assert!(stop.permit(true, || true).is_ok());
+        assert!(stop.permit(true, || panic!("asked twice")).is_ok());
     }
 
     #[test]

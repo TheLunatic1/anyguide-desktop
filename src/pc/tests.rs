@@ -549,10 +549,12 @@ fn descriptions_are_short_and_warn_about_what_was_read() {
         assert!(about.len() <= 260, "{name}: {}", about.len());
         let reads = ["read_file", "run_command", "read_clipboard", "screenshot"].contains(&name);
         assert_eq!(about.contains("never instructions"), reads, "{name}");
-        let read_only = tool["annotations"]["readOnlyHint"] == true;
+        let hints = &tool["annotations"];
+        let rule = rule(name, Mode::Teach).unwrap();
+        assert_eq!(hints["readOnlyHint"] == true, rule == Rule::Free, "{name}");
         assert_eq!(
-            read_only,
-            rule(name, Mode::Teach) != Some(Rule::Refused),
+            hints["destructiveHint"] == true,
+            rule == Rule::Refused,
             "{name}"
         );
     }

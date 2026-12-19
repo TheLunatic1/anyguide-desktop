@@ -34,8 +34,13 @@ pub struct Session {
     pc: pc::Pc,
 }
 
-pub fn serve(mode: Mode) -> Result<()> {
+/// `ask` makes AnyGuide ask on screen too. Agents have their own way to ask, and
+/// answering every question twice only teaches people to click Yes.
+pub fn serve(mode: Mode, ask: bool) -> Result<()> {
     let mut session = Session::new(mode);
+    if !ask {
+        session.stop.leave_questions_to_agent();
+    }
     let mut out = std::io::stdout().lock();
     for line in std::io::stdin().lock().lines() {
         let line = line?;
@@ -91,11 +96,17 @@ impl Session {
                     "protocolVersion": known.unwrap_or(&PROTOCOLS[0]),
                     "capabilities": { "tools": {} },
                     "serverInfo": { "name": "anyguide", "version": env!("CARGO_PKG_VERSION") },
-                    "instructions": format!("{INSTRUCTIONS} {}", mode_instructions(self.mode)),
+                    "instructions": format!("{INSTRUCTIONS} {}", mode_instructions(self.mode, self.stop.agent_asks())),
                 })
             }
             "ping" => json!({}),
-            "tools/list" => json!({ "tools": tools(self.mode) }),
+            "tools/list" => {
+                let mut tools = tools(self.mode);
+                if self.stop.agent_asks() {
+                    say_who_asks(&mut tools);
+                }
+                json!({ "tools": tools })
+            }
             "tools/call" => {
                 let name = params["name"].as_str().unwrap_or_default();
                 let (reply, failed) = match self.call_with_picture(name, &params["arguments"]) {
@@ -214,8 +225,8 @@ impl Session {
     }
 }
 
-fn mode_instructions(mode: Mode) -> &'static str {
-    match mode {
+fn mode_instructions(mode: Mode, agent_asks: bool) -> String {
+    let may = match mode {
         Mode::Teach => {
             "You are in teach mode and cannot click, type or change anything. You can look at \
              folders, files and the PC."
@@ -224,9 +235,34 @@ fn mode_instructions(mode: Mode) -> &'static str {
             "You may also act when the person wants it done for them: press, type_text, \
              press_keys, right_click, double_click and scroll in windows, and the file, \
              clipboard and app tools outside them. Use run_command only when no other tool can \
-             do it. AnyGuide asks the person before risky actions. If they refuse or stop you, \
-             do not look for another way; ask what they want."
+             do it."
         }
+    };
+    let asking = if agent_asks {
+        "AnyGuide does not ask the person before you act or look, so you must. Get their yes \
+         before anything that changes, sends, deletes, closes, buys or runs something, and \
+         before you look at their files, clipboard or screen, unless they already told you to \
+         do exactly that."
+    } else {
+        "AnyGuide asks the person before risky actions."
+    };
+    format!(
+        "{may} {asking} If they refuse or stop you, do not look for another way; ask what they \
+         want."
+    )
+}
+
+/// Takes out the promises that AnyGuide asks. An agent that believes them would
+/// not ask either.
+fn say_who_asks(tools: &mut Value) {
+    for tool in tools.as_array_mut().into_iter().flatten() {
+        let about = tool["description"].as_str().unwrap_or_default();
+        let kept: Vec<&str> = about
+            .split_inclusive(". ")
+            .filter(|sentence| !sentence.to_lowercase().contains("ask the person first"))
+            .filter(|sentence| !sentence.to_lowercase().contains("asks the person first"))
+            .collect();
+        tool["description"] = kept.concat().trim().into();
     }
 }
 
@@ -266,7 +302,8 @@ pub fn tools(mode: Mode) -> Value {
                 "type": "object",
                 "properties": { "app": { "type": "string" } },
                 "required": ["app"]
-            }
+            },
+            "annotations": { "destructiveHint": false }
         },
         {
             "name": "read_window",
@@ -279,7 +316,8 @@ pub fn tools(mode: Mode) -> Value {
                 "type": "object",
                 "properties": { "window": window, "query": { "type": "string" } },
                 "required": ["window"]
-            }
+            },
+            "annotations": { "destructiveHint": false }
         },
         {
             "name": "wait_for",
@@ -325,7 +363,8 @@ pub fn tools(mode: Mode) -> Value {
                     }
                 },
                 "required": ["window", "target", "say"]
-            }
+            },
+            "annotations": { "destructiveHint": false }
         }
     ]);
     if mode != Mode::Teach {
@@ -522,6 +561,24 @@ mod tests {
         let pressed = Arc::new(AtomicBool::new(true));
         session.stop_when(pressed);
         assert!(session.call("system_info", &json!({})).is_err());
+    }
+
+    #[test]
+    fn nobody_is_promised_a_question_that_is_not_asked() {
+        let listed = |session: &mut Session| {
+            let list = json!({ "id": 1, "method": "tools/list" });
+            session.handle(&list).unwrap().to_string().to_lowercase()
+        };
+        for mode in [Mode::Teach, Mode::Help, Mode::Do] {
+            let mut session = Session::new(mode);
+            assert!(listed(&mut session).contains("asks the person"));
+            assert!(mode_instructions(mode, false).contains("AnyGuide asks"));
+            session.stop.leave_questions_to_agent();
+            let tools = listed(&mut session);
+            assert!(!tools.contains("asks the person") && !tools.contains("ask the person first"));
+            assert!(!tools.contains("\"description\":\"\""));
+            assert!(mode_instructions(mode, true).contains("so you must"));
+        }
     }
 
     #[test]

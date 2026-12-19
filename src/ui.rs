@@ -114,6 +114,13 @@ fn score_window(query: &str, title: &str, exe: &str) -> u32 {
     search::score(query, title).max(search::score(query, program))
 }
 
+/// Whether a window may be the one that is meant, next to the best match. Only
+/// an exact name settles it. How long the rest of a title is says nothing: for
+/// "my-notes", "Edit my notes" is not better than "my-notes - File Explorer".
+fn as_likely(score: u32, best: u32) -> bool {
+    score == best || (best < 100 && best > search::CONFIDENT && score > search::CONFIDENT)
+}
+
 #[derive(Serialize, Clone, Debug)]
 pub struct Control {
     pub kind: String,
@@ -271,7 +278,7 @@ impl Ui {
         if best < search::CONFIDENT {
             bail!("no open window matches \"{query}\"");
         }
-        windows.retain(|w| score(w) == best);
+        windows.retain(|w| as_likely(score(w), best));
         // Using the wrong one is worse than asking.
         if windows.len() > 1 {
             let list: Vec<String> = windows
@@ -425,7 +432,14 @@ impl Ui {
         stop: &mut Stop,
     ) -> Result<String> {
         act::check_mode(mode)?;
-        let found = self.pick(window, target, id)?;
+        let inside = match (action, id) {
+            (Action::Scroll(..), None) => self.pick_inside(window, target)?,
+            _ => None,
+        };
+        let found = match inside {
+            Some(found) => found,
+            None => self.pick(window, target, id)?,
+        };
         let label = found.control.label();
         act::check_target(&found.control, action)?;
         let way = match &found.source {
@@ -451,7 +465,10 @@ impl Ui {
         }
         let handle = input::active_part(window.handle()?);
         input::bring_to_front(handle);
-        if !announce(&action.describe(label), stop, || found.area())? {
+        let goes_on = announce(&action.describe(label), stop, || found.area())?;
+        // Only a press is done by the person's own click. Clicking a field does
+        // not type into it.
+        if !goes_on && action == Action::Press {
             return Ok(format!("the person clicked \"{label}\" themselves"));
         }
         match &found.source {
@@ -604,6 +621,21 @@ impl Ui {
             })
             .max_by_key(|(size, _)| *size)
             .map(|(_, pattern)| pattern)
+    }
+
+    /// Something inside the list or pane with this name. `read_window` names
+    /// those only as the group of what they hold. Nothing if a control has the
+    /// name itself.
+    fn pick_inside(&self, window: &Window, target: &str) -> Result<Option<Found>> {
+        let mut found = self.scan_shown(window, Show::IfNeeded)?;
+        let named = |f: &Found| f.control.score(target) >= search::CONFIDENT;
+        if found.iter().any(named) {
+            return Ok(None);
+        }
+        let place = found.iter().position(|f| {
+            f.area().is_some() && search::score(target, &f.group) >= search::CONFIDENT
+        });
+        Ok(place.map(|place| found.swap_remove(place)))
     }
 
     fn pick(&self, window: &Window, target: &str, id: Option<&str>) -> Result<Found> {
@@ -937,6 +969,14 @@ mod tests {
     #[test]
     fn what_list_windows_returns_finds_the_window() {
         let exe = "applicationframehost.exe";
+        let score = |title| score_window("mcp-test", title, "explorer.exe");
+        let (folder, other) = (
+            score("mcp-test - File Explorer"),
+            score("AnyGuide MCP test"),
+        );
+        assert!(as_likely(folder, other.max(folder)) && as_likely(other, other.max(folder)));
+        assert!(!as_likely(folder, score("mcp-test")));
+        assert!(!as_likely(score("Calculator"), folder));
         assert_eq!(score_window(exe, "Calculator", exe), 100);
         assert_eq!(score_window("...", "...", exe), 100);
         assert_eq!(score_window("calculator", "Calculator", exe), 100);

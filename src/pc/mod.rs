@@ -370,6 +370,15 @@ impl Pc {
         };
         // Always asked: nothing is known about what is at that spot.
         self.permit_at(stop, true, &question, Some(around))?;
+        if stop.agent_asks() {
+            // Nobody was asked here, so this is the person's chance to press Esc.
+            let notice = format!("AnyGuide will {how} here. Press Esc to stop.");
+            let goes_on =
+                stop.warn(|stop| overlay::glow(&notice, act::WARNING_TIME, stop, || Some(around)))?;
+            if !goes_on && text.is_none() {
+                return Ok("the person clicked there themselves".into());
+            }
+        }
         if Spot::at(x, y)?.window != spot.window {
             bail!(
                 "another window is at that spot now, so nothing was clicked; take a new screenshot"
@@ -455,12 +464,18 @@ pub fn base64(bytes: &[u8]) -> String {
 pub fn tools(mode: Mode) -> Vec<Value> {
     let text = |about: &str| json!({ "type": "string", "description": about });
     let tool = |name: &str, about: &str, properties: Value, required: &[&str]| {
-        let read_only = rule(name, Mode::Teach) != Some(Rule::Refused);
+        let changes = rule(name, Mode::Teach) == Some(Rule::Refused);
+        let mut hints = json!({ "destructiveHint": changes });
+        // Many agents run "read only" tools without asking. These change nothing
+        // either, but what they show can be private, so they are not marked.
+        if !changes && rule(name, Mode::Teach) == Some(Rule::Free) {
+            hints["readOnlyHint"] = true.into();
+        }
         json!({
             "name": name,
             "description": about,
             "inputSchema": { "type": "object", "properties": properties, "required": required },
-            "annotations": { "readOnlyHint": read_only, "destructiveHint": !read_only }
+            "annotations": hints
         })
     };
     let path = text("Full path, like C:\\Users\\Ann\\Documents\\notes.txt");

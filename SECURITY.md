@@ -17,20 +17,27 @@ Please say which version you used, what you did, what happened, and what an atta
 
 ## What counts as a security problem
 
-- An action that needs approval happens without it, or something other than the person can approve it.
-- AnyGuide clicks, types or scrolls in teach mode ("Show me how"), or opens an app there without asking.
-- Text in a window, a file or a web page leads an AI to an action that should have needed approval, and AnyGuide does not ask.
+- With the AI inside the app, or with `anyguide mcp --ask`, an action that needs approval happens without it, or something other than the person can approve it.
+- AnyGuide clicks, types or scrolls in teach mode ("Show me how"), or the app's own AI opens a program there without asking.
+- Text in a window, a file or a web page leads an AI to an action that should have needed approval, and AnyGuide does not ask although it should.
 - AnyGuide types into a password field.
 - An action still happens after the person pressed Stop, or Esc during the warning. Or the next action in that task happens without a question.
 - A click, key press or text lands in another window than the one that was named.
 - An API key is written to a file, shown, or sent to a server it was not meant for.
 - Text from windows goes somewhere the person did not choose.
 - A conversation or a picture of a window is written to disk, or a saved map holds something that the [README](README.md#privacy) says is left out.
-- A tool reads or changes a [protected place](#protections-for-the-whole-pc-tools), or reads a file that holds keys without asking.
-- A file is changed, moved or deleted, or a command or program is started, without the person's yes.
+- A tool reads or changes a [protected place](#protections-for-the-whole-pc-tools), or the app's own AI reads a file that holds keys without asking.
+- The app's own AI changes, moves or deletes a file, or starts a command or program, without the person's yes.
 - `open_app` opens something that is not an app in the Start menu.
 
 If you are not sure, report it privately anyway.
+
+## Who asks the person
+
+- **The AI inside the app:** AnyGuide asks, in a Windows dialog.
+- **An AI agent connected over MCP:** the agent asks, with its own yes or no. AnyGuide does not ask again unless the server was started with `--ask`. So an agent that approves its own tools acts without any question. Teach mode, the protected places, the ban on password fields and administrator rights, and Esc work either way. After Esc, AnyGuide itself asks once before the next action.
+
+Where this page says that something asks, it means the app's own AI, or `--ask`.
 
 ## Protections for the whole-PC tools
 
@@ -51,7 +58,7 @@ AnyGuide checks where a path really leads, not how it is written. Links, junctio
 - It refuses to run when AnyGuide was started as administrator, and it refuses commands that ask for administrator rights.
 - It also refuses commands that name a protected place or a saved-password tool, or that hide what they run. **These filters look for words, and a command can disguise them.** They are a help, not a wall. If the person allows a command, it can do anything the person can do, including reaching the protected places. The dialog is the protection.
 
-A problem here is: the dialog shows something else than what runs, a command runs without the dialog, or a command runs with administrator rights.
+A problem here is: the dialog shows something else than what runs, a command runs without the dialog, or a command runs with administrator rights. An agent without `--ask` has to show the command itself.
 
 ## What AnyGuide does not protect against
 

@@ -90,6 +90,10 @@ enum Command {
         /// What an AI agent may do
         #[arg(long, value_enum, default_value_t = act::Mode::Teach)]
         mode: act::Mode,
+        /// Also ask on screen before risky actions. Without this, the agent is
+        /// trusted to ask you itself
+        #[arg(long)]
+        ask: bool,
     },
 }
 
@@ -146,7 +150,7 @@ fn main() -> Result<()> {
             })?;
             println!("{answer}");
         }
-        Command::Mcp { mode } => mcp::serve(mode)?,
+        Command::Mcp { mode, ask } => mcp::serve(mode, ask)?,
     }
     Ok(())
 }

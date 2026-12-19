@@ -98,7 +98,7 @@ The window makes room for a small strip that shows each step. When AnyGuide is d
 
 ## Safety Rules
 
-These rules are in the program itself, mostly in [`src/act.rs`](src/act.rs). An AI cannot switch them off.
+These rules are in the program itself, mostly in [`src/act.rs`](src/act.rs). An AI cannot switch them off. Where they say AnyGuide asks, that is for the AI inside the app. An [agent connected over MCP](#for-developers-ai-agents-mcp) asks you itself.
 
 - **"Show me how" never clicks or types.** It can bring a window to the front, and it can open an app if you say yes.
 - **You see it first.** Before each click, key press, typing or scrolling, AnyGuide shows for about one second what it will do.
@@ -120,7 +120,7 @@ In "Do it for me", AnyGuide does these **without asking**:
 - scroll;
 - type into an **empty** field, if the text has no line break or tab;
 - press keys that only move around, copy or search, such as Tab, the arrow keys and Ctrl+F. It first looks where the cursor is: on a slider or a list of choices, an arrow key changes something, so there it asks. In a terminal it always asks;
-- look at folders, file names, running programs and facts about the PC, read text files, and open ordinary files and folders.
+- look at running programs and facts about the PC, read text files, and open ordinary files and folders.
 
 It asks before everything else, for example other buttons, check boxes, links, double-clicks, Enter, replacing text that is already in a field, clicking text it read from a picture, changing or deleting files, files that often hold keys, the clipboard, web pages, programs and commands.
 
@@ -248,7 +248,7 @@ anyguide show calculator Five --say "Press 5"
 
 ## For Developers: AI Agents (MCP)
 
-MCP is a common way to give tools to AI agents. With it, your own agent can use AnyGuide under the same safety rules. Most MCP clients accept a block like this:
+MCP is a common way to give tools to AI agents. With it, your own agent can use AnyGuide. The agent asks you before it uses a tool, so AnyGuide does not ask a second time. Make sure your agent does ask, or add `"--ask"` to the `args` to let AnyGuide ask too. Most MCP clients accept a block like this:
 
 ```json
 {
