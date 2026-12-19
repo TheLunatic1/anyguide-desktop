@@ -1,0 +1,32 @@
+# Hosts website/ as a free Render static site, which never sleeps.
+# See website/README.md.
+services:
+  - type: web
+    name: anyguide-website
+    runtime: static
+    # No rootDir: the build reads the app's version from Cargo.toml.
+    buildCommand: cd website && npm ci --include=dev && npm run build
+    staticPublishPath: ./website/dist
+    envVars:
+      - key: NODE_VERSION
+        value: "24"
+      - key: SITE_URL
+        value: https://anyguide.nratlabs.com
+    buildFilter:
+      paths:
+        - website/**
+        - Cargo.toml
+        - render.yaml
+    headers:
+      - path: /*
+        name: Content-Security-Policy
+        value: "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self'; connect-src 'self' https://api.github.com; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+      - path: /*
+        name: X-Content-Type-Options
+        value: nosniff
+      - path: /*
+        name: Referrer-Policy
+        value: strict-origin-when-cross-origin
+      - path: /assets/*
+        name: Cache-Control
+        value: public, max-age=31536000, immutable

@@ -46,6 +46,25 @@ jobs:
       - name: Tests
         run: cargo test --locked
 
+  website:
+    name: Build the website
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: website
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install
+        run: npm ci
+
+      - name: Build
+        run: npm run build
+
   # Rules: deny.toml. This action is a Linux container, so it cannot run on
   # Windows. deny.toml makes it check the Windows dependencies.
   dependencies:
