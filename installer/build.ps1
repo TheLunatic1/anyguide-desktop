@@ -27,6 +27,10 @@ if (-not $SkipBuild) {
 $exe = Join-Path $root 'target\release\anyguide.exe'
 if (-not (Test-Path $exe)) { throw "Missing $exe" }
 
+# Everything must be inside the program, as not every PC has this file.
+$bytes = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($exe))
+if ($bytes -match 'VCRUNTIME\d+(_1)?\.dll') { throw "The program needs $($Matches[0]). See .cargo\config.toml" }
+
 $dist = Join-Path $root 'dist'
 New-Item -ItemType Directory -Force $dist | Out-Null
 $portable = Join-Path $dist "AnyGuide-$version-portable.exe"

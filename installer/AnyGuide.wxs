@@ -12,7 +12,7 @@
 -->
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
   <Package Name="AnyGuide"
-           Manufacturer="AnyGuide"
+           Manufacturer="Salman Toha"
            Version="$(Version)"
            UpgradeCode="b88e21d4-ff6d-4374-b82c-03ffe58ad078"
            Scope="perUser"

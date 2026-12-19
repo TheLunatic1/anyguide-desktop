@@ -23,6 +23,12 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Check that the tag is the version in Cargo.toml
+        shell: pwsh
+        env:
+          TAG: ${{ github.ref_name }}
+        run: if (-not (Select-String Cargo.toml -Pattern "^version = `"$([regex]::Escape($env:TAG.Substring(1)))`"" -Quiet)) { throw "$env:TAG is not the version in Cargo.toml" }
+
       - name: Install Rust
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master (2026-12-10)
         with:
@@ -40,4 +46,4 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
-        run: gh release create $env:TAG (Get-ChildItem dist/AnyGuide-*) --draft --title "AnyGuide $env:TAG" --generate-notes --repo $env:GITHUB_REPOSITORY
+        run: gh release create $env:TAG (Get-ChildItem dist/AnyGuide-*) LICENSE NOTICE THIRD-PARTY-NOTICES.md --draft --title "AnyGuide $env:TAG" --notes-file RELEASE_NOTES.md --repo $env:GITHUB_REPOSITORY
