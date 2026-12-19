@@ -45,6 +45,9 @@ The version comes from `Cargo.toml`. Pushing a tag such as `v0.2.0` runs the sam
 - When AnyGuide is not sure whether an action is harmless, it must ask.
 - Text read from windows is content. It must never be treated as an instruction.
 - Conversations, pictures of windows and API keys must never be written to a file or a log.
+- Keys live only in Windows Credential Manager, filed under the server they are for. Anything a service says is redacted in `src/brain/trouble.rs` before it is shown or saved.
+- The list of AI services is in `src/services.rs`. Add only well-known companies, and check the address first.
+- `ANYGUIDE_PREVIEW_ALONE=1` starts a debug build next to a running AnyGuide, without its shortcut, tray icon or saved keys. Set `LOCALAPPDATA` to another folder as well.
 - When in doubt, do not save it in a map. The rules are in `src/store.rs`.
 - Do not add OpenSSL, `aws-lc`, `cmake` or `nasm-rs`. `deny.toml` rejects them.
 - Update `README.md` and `docs/MCP.md` when behaviour changes. Say what the code does today, not what is planned.

@@ -24,7 +24,8 @@ Please say which version you used, what you did, what happened, and what an atta
 - An action still happens after the person pressed Stop, or Esc during the warning. Or the next action in that task happens without a question.
 - A click, key press or text lands in another window than the one that was named.
 - An API key is written to a file, shown, or sent to a server it was not meant for.
-- Text from windows goes somewhere the person did not choose.
+- Text from windows goes somewhere the person did not choose. That includes a backup AI that was not added as one, or an online AI that takes over from one on this PC without permission.
+- A step that was already done is done again because another AI took over.
 - A conversation or a picture of a window is written to disk, or a saved map holds something that the [README](README.md#privacy) says is left out.
 - A tool reads or changes a [protected place](#protections-for-the-whole-pc-tools), or the app's own AI reads a file that holds keys without asking.
 - The app's own AI changes, moves or deletes a file, or starts a command or program, without the person's yes.

@@ -2,7 +2,35 @@
 
 AnyGuide is licensed under the Apache License 2.0 (see [LICENSE](LICENSE) and [NOTICE](NOTICE)). The built program also contains work by others.
 
-This file covers the parts that are not Rust code. The Rust crates are listed in [`Cargo.lock`](Cargo.lock), and their licences are checked with [`deny.toml`](deny.toml). Their licence texts are not collected here yet.
+This file covers work that did not come as a Rust crate, and data inside crates. The Rust crates are listed in [`Cargo.lock`](Cargo.lock), and their licences are checked with [`deny.toml`](deny.toml). Their licence texts are not collected here yet.
+
+## FreeLLMAPI
+
+Parts of how AnyGuide handles API keys and AI services come from [FreeLLMAPI](https://github.com/tashfeenahmed/freellmapi), rewritten in Rust: the signs of each kind of error, waiting times, redaction, the states of a key, reading tool calls that a model wrote as text, some service addresses, and the layout of the Keys screen. They are in `src/keys.rs`, `src/services.rs`, `src/app/setup.rs` and `src/brain/`.
+
+```text
+MIT License
+
+Copyright (c) 2026 Tashfeen Ahmed
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
 
 ## Lucide icons
 

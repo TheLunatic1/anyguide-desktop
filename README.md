@@ -82,9 +82,13 @@ Both are the same program. Use the installer if you want a Start menu entry; use
 ## How to Start
 
 1. **Open AnyGuide.** Start it from the Start menu if you installed it, or double-click the portable `.exe`.
-2. **Choose an AI.**
+2. **Choose an AI** in the settings. Every service is shown by name.
    - **A free AI on this PC.** Install [Ollama](https://ollama.com), then run `ollama pull qwen3` in a terminal to download a model. You need no account. A PC with little memory may be slow.
-   - **Anthropic.** Paste a key from your Anthropic account. Using it costs money.
+   - **Another program on this PC:** LM Studio, or [FreeLLMAPI](https://github.com/tashfeenahmed/freellmapi), which passes your text on to online services.
+   - **An online service.** Press **Get a key**, sign in on the page that opens, then paste the key in AnyGuide. AnyGuide checks it and shows "Working". Some can be tried for free, with limits that the service sets: Google Gemini, Groq, Cerebras, Mistral, OpenRouter, NVIDIA, Cohere, Hugging Face, Z.ai and Ollama Cloud. Others cost money: OpenAI, Anthropic, DeepSeek, xAI, Together, Fireworks, Moonshot, Qwen and SiliconFlow.
+   - **Another server** that works like OpenAI's. Type its address.
+
+   **Test** sends one very short question, to see if everything works.
 3. **Say what you want to do.** For example: "make the text bigger".
 4. **Choose a mode** and press **Start**.
 
@@ -93,6 +97,11 @@ The window makes room for a small strip that shows each step. When AnyGuide is d
 **To stop:** press **Stop** on the strip, or **Ctrl+Shift+F1**. If something is glowing, **Esc** also works.
 
 **Ctrl+Shift+F1** also opens and hides the AnyGuide window at any time. If another app already uses these keys, AnyGuide picks other ones and shows them at the bottom of its window. When you close the window, AnyGuide stays next to the clock. Right-click its icon there to quit.
+
+### If an AI stops working
+
+- **Keys.** The **Keys** screen shows every key, how it is doing, and the reason if something is wrong. You can add several keys for one service. If one reaches its limit, AnyGuide goes on with the next. A key that the service does not accept three times in a row is switched off, and AnyGuide tells you. Some services have no free way to check a key, and AnyGuide says so.
+- **Backup AIs.** You can choose other services that take over when yours reaches a limit or stops working. There are none until you add one. The backup gets a short summary of what was asked and done, and goes on from there. The list of steps tells you when this happens.
 
 ---
 
@@ -139,8 +148,12 @@ AnyGuide has no account and no tracking. It connects only to the AI you choose.
 While AnyGuide works, it can read the windows you have open: their titles, the names of buttons, files, messages and tabs, and sometimes all the text in a picture of a window. It can also look at the names of your files and folders and of running programs, and read text files as the safety rules allow. Pictures are never saved, and the built-in AI is not sent pictures. The text, your request and the conversation go to your AI:
 
 - **A model on this PC:** the text stays on your PC. Ollama also offers models that run online. AnyGuide checks the model you chose, and the settings screen tells you if what it reads stays on this PC, goes over the internet, or if AnyGuide cannot tell. AnyGuide never picks an online model by itself.
-- **Anthropic:** the text goes to Anthropic, under its privacy rules.
+- **FreeLLMAPI:** it runs on this PC, but sends the text on to online services.
+- **An online service:** the text goes to that service, under its privacy rules. Some services may use what you send to a free account to train their AI, so read their rules first.
 - **Another server address you typed:** the text goes to that server.
+- **Backup AIs:** if one takes over, the text goes to it too. If your AI runs on this PC, no online AI takes over unless you turn that on under **Backup AIs**.
+
+When you add a key, look at your keys or press **Check now**, AnyGuide asks the service if it knows the key. Nothing from your PC is sent with that.
 
 Close windows with private things before you start, if you do not want the AI to see them.
 
@@ -148,7 +161,8 @@ Close windows with private things before you start, if you do not want the AI to
 
 | What | Where |
 |---|---|
-| Settings: which AI, model and server address | `%LOCALAPPDATA%\AnyGuide\config.json` |
+| Settings: which AIs, models and server addresses | `%LOCALAPPDATA%\AnyGuide\config.json` |
+| What is known about each key: its name, if it works, and why not. Never the key | `%LOCALAPPDATA%\AnyGuide\keys.json` |
 | Maps: which controls each app has | `%LOCALAPPDATA%\AnyGuide\maps.db` |
 | That you have seen the welcome screen | `%LOCALAPPDATA%\AnyGuide\welcomed` |
 | API keys | Windows Credential Manager, not in a file |
@@ -170,7 +184,7 @@ No filter is perfect, so a personal word could still get through. The list of pr
 
 ### Deleting everything
 
-Remove your key in AnyGuide's settings, quit AnyGuide, and run this in PowerShell:
+Remove your keys on AnyGuide's **Keys** screen, quit AnyGuide, and run this in PowerShell:
 
 ```powershell
 Remove-Item "$env:LOCALAPPDATA\AnyGuide" -Recurse
