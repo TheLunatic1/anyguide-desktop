@@ -1,6 +1,6 @@
 # AnyGuide MCP server
 
-`anyguide mcp` is an MCP server. It lets an AI agent read windows, point at controls, and act for the person if the chosen mode allows it. To set it up, see the [README](../README.md#for-developers-other-ai-agents-mcp).
+`anyguide mcp` is an MCP server. It lets an AI agent read windows, point at controls, and act for the person if the chosen mode allows it. To set it up with one click, open AnyGuide's Settings and choose **AI apps > Connect**. To do it by hand, see the [README](../README.md#for-developers-ai-agents-mcp).
 
 The AI inside the AnyGuide app uses the same tools. It always asks the person in a Windows dialog, because nobody else would ask for it.
 

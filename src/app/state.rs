@@ -13,6 +13,8 @@ pub enum Screen {
     Welcome,
     Home,
     Settings,
+    /// Other AI apps, and whether they use AnyGuide.
+    Connect,
 }
 
 pub const MODES: [Mode; 3] = [Mode::Teach, Mode::Help, Mode::Do];

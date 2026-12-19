@@ -5,6 +5,7 @@
 //! focus from the app being used.
 
 mod ai;
+mod connect;
 mod desktop;
 mod look;
 mod state;
@@ -49,6 +50,7 @@ pub struct App {
     address: Entity<InputState>,
     key: Entity<InputState>,
     model: Entity<InputState>,
+    connect: connect::Connect,
     /// The list of models, made again for each new list.
     models: Option<(u32, Entity<SelectState<Vec<SharedString>>>)>,
     main: isize,
@@ -223,6 +225,7 @@ impl App {
                 address,
                 key,
                 model,
+                connect: connect::Connect::default(),
                 models: None,
                 main,
                 strip: 0,
@@ -370,6 +373,7 @@ impl App {
                 }
                 self.find_models(cx);
             }
+            Screen::Connect => self.connect.open(),
             _ => self.focus_goal = true,
         }
         cx.notify();
@@ -451,6 +455,7 @@ impl App {
     pub(super) fn escape(&mut self, cx: &mut Context<Self>) {
         match self.state.screen {
             Screen::Settings => self.show(Screen::Home, cx),
+            Screen::Connect => self.show(Screen::Settings, cx),
             Screen::Home if self.state.tray || self.state.hotkey.is_some() => self.hide(cx),
             _ => {}
         }

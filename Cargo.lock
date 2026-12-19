@@ -320,6 +320,7 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
+ "toml_edit 0.22.27",
  "uiautomation",
  "ureq",
  "windows 0.101.0",

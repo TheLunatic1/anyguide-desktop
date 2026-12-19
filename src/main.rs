@@ -8,6 +8,7 @@ mod act;
 mod app;
 mod brain;
 mod config;
+mod connect;
 mod input;
 mod launch;
 mod mcp;

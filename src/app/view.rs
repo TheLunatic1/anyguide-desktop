@@ -21,7 +21,7 @@ use crate::brain::Destination;
 
 const BAR: f32 = 22.;
 const BODY: f32 = 16.;
-const SMALL: f32 = 15.;
+pub(super) const SMALL: f32 = 15.;
 
 impl Render for App {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -31,6 +31,7 @@ impl Render for App {
             Screen::Welcome => self.welcome(c, cx),
             Screen::Home => self.home(c, cx),
             Screen::Settings => self.settings(c, cx),
+            Screen::Connect => self.connect_screen(c, cx),
         };
         div()
             .id("anyguide")
@@ -353,6 +354,26 @@ impl App {
             let parts: Vec<&str> = hotkey.split(" + ").collect();
             rows.push(setting(c, "Shortcut", keys(c, &parts)));
         }
+        let connect = div()
+            .flex()
+            .items_center()
+            .gap(px(12.))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(px(SMALL))
+                    .text_color(hsla(c.soft))
+                    .child("Let AI apps such as VS Code or Cursor use AnyGuide (MCP)."),
+            )
+            .child(
+                Button::new("connect")
+                    .outline()
+                    .label("Connect")
+                    .accessibility_label("Connect AI apps")
+                    .on_click(cx.listener(|app, _, _, cx| app.show(Screen::Connect, cx))),
+            );
+        rows.push(setting(c, "AI apps", connect.into_any_element()));
 
         let foot = div()
             .flex()
@@ -793,7 +814,7 @@ fn measure(
 }
 
 /// A label and its control, one row of the settings.
-fn setting(c: Colors, label: &'static str, control: AnyElement) -> AnyElement {
+pub(super) fn setting(c: Colors, label: &'static str, control: AnyElement) -> AnyElement {
     div()
         .flex()
         .items_center()
@@ -826,7 +847,7 @@ fn keys(c: Colors, names: &[&str]) -> AnyElement {
         .into_any_element()
 }
 
-fn strong(text: impl Into<SharedString>) -> gpui_kit::Div {
+pub(super) fn strong(text: impl Into<SharedString>) -> gpui_kit::Div {
     div().font_weight(FontWeight::SEMIBOLD).child(text.into())
 }
 
@@ -839,7 +860,7 @@ fn dot(side: f32) -> gpui_kit::Div {
 }
 
 /// The app's logo: a dark ring around a dot on an amber tile.
-fn mark(side: f32) -> gpui_kit::Div {
+pub(super) fn mark(side: f32) -> gpui_kit::Div {
     div()
         .size(px(side))
         .flex()
@@ -860,7 +881,7 @@ fn mark(side: f32) -> gpui_kit::Div {
         )
 }
 
-trait OnBackground {
+pub(super) trait OnBackground {
     fn when_on(self, on: bool, color: u32) -> Self;
 }
 

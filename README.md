@@ -248,7 +248,11 @@ anyguide show calculator Five --say "Press 5"
 
 ## For Developers: AI Agents (MCP)
 
-MCP is a common way to give tools to AI agents. With it, your own agent can use AnyGuide. The agent asks you before it uses a tool, so AnyGuide does not ask a second time. Make sure your agent does ask, or add `"--ask"` to the `args` to let AnyGuide ask too. Most MCP clients accept a block like this:
+MCP is a common way to give tools to AI agents. With it, your own agent can use AnyGuide. The agent asks you before it uses a tool, so AnyGuide does not ask a second time. Make sure your agent does ask, or add `"--ask"` to the `args` to let AnyGuide ask too.
+
+**The easy way:** open AnyGuide, go to Settings, then **AI apps > Connect**. Choose whether apps may only show you things or also act for you, and click **Connect** next to your app. It knows Antigravity, Codex, Cursor, Gemini CLI, LM Studio, VS Code and Windsurf; for any other app, use **Choose its settings file** or **Copy setup**. Then restart that app. Your other settings in that file stay as they are, and a copy from before is kept next to it, ending in `.before-anyguide`.
+
+**By hand:** most MCP clients accept a block like this:
 
 ```json
 {
