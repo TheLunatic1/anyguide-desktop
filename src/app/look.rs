@@ -14,6 +14,8 @@ pub struct Colors {
     pub line: u32,
     pub pick: u32,
     pub key: u32,
+    pub good: u32,
+    pub bad: u32,
 }
 
 pub const LIGHT: Colors = Colors {
@@ -23,6 +25,8 @@ pub const LIGHT: Colors = Colors {
     line: 0xE3E5E5,
     pick: 0xF0F1F1,
     key: 0xFFFFFF,
+    good: 0x1B6E3C,
+    bad: 0xB3261E,
 };
 
 pub const DARK: Colors = Colors {
@@ -32,6 +36,8 @@ pub const DARK: Colors = Colors {
     line: 0x313435,
     pick: 0x2A2C2D,
     key: 0x242627,
+    good: 0x7FD69B,
+    bad: 0xFF9A8F,
 };
 
 /// Follows Windows.
@@ -73,7 +79,9 @@ mod tests {
         for c in [LIGHT, DARK] {
             for back in [c.face, c.pick] {
                 assert!(contrast(c.text, back) >= 7.0);
-                assert!(contrast(c.soft, back) >= 4.5);
+                for text in [c.soft, c.good, c.bad] {
+                    assert!(contrast(text, back) >= 4.5);
+                }
             }
         }
     }

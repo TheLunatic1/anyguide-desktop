@@ -1,9 +1,9 @@
 //! What the window knows and how it changes. No windows or threads here, so
 //! all of it can be tested.
 
-use super::ai::{Ai, Choice, Model};
+use super::settings::{KeyPage, Settings};
 use crate::act::Mode;
-use crate::brain::{Destination, Event};
+use crate::brain::Event;
 
 /// Older lines are dropped; the person only needs the recent ones.
 const MAX_LINES: usize = 50;
@@ -15,6 +15,8 @@ pub enum Screen {
     Settings,
     /// Other AI apps, and whether they use AnyGuide.
     Connect,
+    Keys,
+    Backups,
 }
 
 pub const MODES: [Mode; 3] = [Mode::Teach, Mode::Help, Mode::Do];
@@ -27,6 +29,7 @@ pub struct State {
     /// What AnyGuide said last. While this is set, the person is replying.
     pub answer: Option<String>,
     pub settings: Settings,
+    pub keys: KeyPage,
     /// The shortcut Windows gave us, if any was free.
     pub hotkey: Option<&'static str>,
     /// Until the tray icon is there, closing the window means quitting.
@@ -46,6 +49,7 @@ impl State {
             job: None,
             answer: None,
             settings,
+            keys: KeyPage::default(),
             hotkey: None,
             tray: false,
         }
@@ -214,158 +218,25 @@ pub fn sentence(text: &str) -> String {
     format!("{}{}{end}", first.to_uppercase(), letters.as_str())
 }
 
-pub enum Models {
-    Unknown,
-    Looking,
-    Found(Vec<Model>),
-    Failed(String),
-}
-
-/// The settings screen. Nothing here counts until Save.
-pub struct Settings {
-    pub ai: Ai,
-    pub local: Choice,
-    pub cloud: Choice,
-    /// Held only while it is being typed, and cleared as soon as it is saved.
-    pub key: String,
-    pub models: Models,
-    /// The person would rather type the model's name than pick it.
-    pub typing_model: bool,
-    /// Tells a slow answer about another server apart from the current one.
-    pub lookup: u32,
-    /// Where what is read goes. Unknown until the server was asked.
-    pub destination: Destination,
-    /// The same as `lookup`, for the destination.
-    pub check: u32,
-    pub note: Option<String>,
-    /// Whether the saved settings are enough to start a job.
-    pub ready: bool,
-}
-
-impl Settings {
-    pub fn new(ai: Ai, local: Choice, cloud: Choice) -> Self {
-        let mut settings = Self {
-            ai,
-            local,
-            cloud,
-            key: String::new(),
-            models: Models::Unknown,
-            typing_model: false,
-            lookup: 0,
-            destination: Destination::Unknown,
-            check: 0,
-            note: None,
-            ready: false,
-        };
-        settings.ready = settings.missing().is_none();
-        settings
-    }
-
-    pub fn choice(&self) -> &Choice {
-        match self.ai {
-            Ai::Local => &self.local,
-            Ai::Cloud => &self.cloud,
-        }
-    }
-
-    pub fn choice_mut(&mut self) -> &mut Choice {
-        match self.ai {
-            Ai::Local => &mut self.local,
-            Ai::Cloud => &mut self.cloud,
-        }
-    }
-
-    /// Whether the model is picked from a list rather than typed.
-    pub fn picking(&self) -> bool {
-        !self.typing_model && matches!(self.models, Models::Found(_))
-    }
-
-    /// A server elsewhere may want a key. One on this PC does not.
-    pub fn takes_key(&self) -> bool {
-        self.ai == Ai::Cloud || !self.local.stays_here()
-    }
-
-    /// For when the list no longer fits the server address.
-    pub fn forget_models(&mut self) {
-        self.lookup += 1;
-        self.models = Models::Unknown;
-    }
-
-    /// Claims nothing until a new answer arrives, and returns its number.
-    pub fn forget_destination(&mut self) -> u32 {
-        self.check += 1;
-        self.destination = Destination::Unknown;
-        self.check
-    }
-
-    pub fn found_destination(&mut self, check: u32, found: Destination) {
-        if check == self.check {
-            self.destination = found;
-        }
-    }
-
-    /// Marks a new lookup and returns its number, or nothing if it is too
-    /// early to ask.
-    pub fn look_up_models(&mut self) -> Option<u32> {
-        // Any answer still on its way is about something else now.
-        self.lookup += 1;
-        if self.missing().is_some() {
-            self.models = Models::Unknown;
-            return None;
-        }
-        self.models = Models::Looking;
-        Some(self.lookup)
-    }
-
-    pub fn found_models(&mut self, lookup: u32, result: Result<Vec<String>, String>) {
-        if lookup != self.lookup {
-            return;
-        }
-        self.models = match result {
-            Ok(names) if names.is_empty() => Models::Failed(
-                "This server has no models yet. Download one there, then look again.".into(),
-            ),
-            Ok(names) => {
-                let mut list = vec![Model::default()];
-                list.extend(names.into_iter().map(Model));
-                Models::Found(list)
-            }
-            Err(error) => Models::Failed(sentence(&error)),
-        };
-    }
-
-    /// What still has to be filled in before this can work.
-    pub fn missing(&self) -> Option<&'static str> {
-        match self.ai {
-            Ai::Cloud if !self.cloud.key_saved => Some("Paste your Anthropic key first."),
-            Ai::Local if self.local.address.trim().is_empty() => {
-                Some("Type the server address first.")
-            }
-            _ => None,
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::Config;
+    use crate::services::by_id;
 
-    fn settings(ai: Ai) -> Settings {
-        let choice = Choice {
-            model: Model::default(),
-            address: "http://localhost:1".into(),
-            key_saved: false,
-        };
-        Settings::new(ai, choice.clone(), choice)
+    fn settings(id: &str) -> Settings {
+        let mut saved = crate::config::Settings::default();
+        saved.choose(Config::at(by_id(id).unwrap()));
+        Settings::new(saved, Vec::new())
     }
 
     fn state() -> State {
-        State::new(true, settings(Ai::Local))
+        State::new(true, settings("ollama"))
     }
 
     #[test]
     fn begins_with_the_welcome_and_the_safest_mode() {
-        let s = State::new(false, settings(Ai::Local));
+        let s = State::new(false, settings("ollama"));
         assert_eq!(s.screen, Screen::Welcome);
         assert_eq!(s.mode, Mode::Teach);
     }
@@ -379,7 +250,7 @@ mod tests {
 
     #[test]
     fn without_an_ai_the_goal_is_kept_and_settings_open() {
-        let mut s = State::new(true, settings(Ai::Cloud));
+        let mut s = State::new(true, settings("anthropic"));
         s.goal = "লেখা বড় করো".into();
         assert!(!s.start());
         assert_eq!(s.screen, Screen::Settings);
@@ -496,38 +367,5 @@ mod tests {
         s.step_mode(1);
         s.step_mode(1);
         assert_eq!(s.mode, Mode::Do);
-    }
-
-    #[test]
-    fn a_late_model_list_is_ignored() {
-        let mut s = settings(Ai::Local);
-        let old = s.look_up_models().unwrap();
-        s.local.address = "http://elsewhere".into();
-        let new = s.look_up_models().unwrap();
-        s.found_models(old, Ok(vec!["wrong".into()]));
-        assert!(matches!(s.models, Models::Looking));
-        s.found_models(new, Ok(vec!["right".into()]));
-        assert!(s.picking());
-    }
-
-    #[test]
-    fn an_old_answer_never_claims_that_text_stays_here() {
-        let mut s = settings(Ai::Local);
-        let old = s.forget_destination();
-        let new = s.forget_destination();
-        s.found_destination(old, Destination::ThisPc);
-        assert_eq!(s.destination, Destination::Unknown);
-        s.found_destination(new, Destination::Elsewhere);
-        assert_eq!(s.destination, Destination::Elsewhere);
-    }
-
-    #[test]
-    fn the_cloud_needs_a_key_and_a_local_ai_does_not() {
-        let mut s = settings(Ai::Cloud);
-        assert!(!s.ready && s.look_up_models().is_none());
-        s.cloud.key_saved = true;
-        assert!(s.look_up_models().is_some());
-        assert!(settings(Ai::Local).ready);
-        assert!(!settings(Ai::Local).takes_key());
     }
 }

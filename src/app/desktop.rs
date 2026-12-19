@@ -8,6 +8,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicIsize, Ordering};
 
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
+use windows::Globalization::DateTimeFormatting::DateTimeFormatter;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
@@ -24,7 +25,16 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, w};
 
-const CLASS: PCWSTR = w!("AnyGuideDesktop");
+use crate::config::is_preview;
+
+/// Other copies find this one by the class of its hidden window.
+fn class() -> PCWSTR {
+    match is_preview() {
+        true => w!("AnyGuidePreview"),
+        false => w!("AnyGuideDesktop"),
+    }
+}
+
 const TRAY: u32 = WM_APP;
 const OPEN: u32 = WM_APP + 1;
 const SHOW_STRIP: u32 = WM_APP + 2;
@@ -66,10 +76,41 @@ thread_local! {
     static SIGNALS: OnceCell<UnboundedSender<Signal>> = const { OnceCell::new() };
 }
 
+/// A time in the person's own format, with the date if it is not today. Times
+/// are in seconds since 1970.
+pub fn local_time(time: u64, now: u64) -> String {
+    let write = |seconds: u64, what: &DateTimeFormatter| {
+        // Windows counts in 100 nanoseconds since 1601.
+        let ticks = (seconds as i64 + 11_644_473_600) * 10_000_000;
+        what.Format(windows::Foundation::DateTime {
+            universal_time: ticks,
+        })
+    };
+    let text = || {
+        let clock = write(time, &DateTimeFormatter::ShortTime()?)?.to_string_lossy();
+        let day = DateTimeFormatter::ShortDate()?;
+        let (its, today) = (
+            write(time, &day)?.to_string_lossy(),
+            write(now, &day)?.to_string_lossy(),
+        );
+        windows::core::Result::Ok(match its == today {
+            true => clock,
+            false => format!("{clock} on {its}"),
+        })
+    };
+    // Windows adds invisible marks for the direction of writing.
+    let text: windows::core::Result<String> = text();
+    text.unwrap_or_else(|_| "later".into())
+        .replace(['\u{200e}', '\u{200f}'], "")
+}
+
 /// Brings up the copy that is already running, if there is one.
 pub fn wake_running_copy() -> bool {
+    if is_preview() {
+        return false;
+    }
     unsafe {
-        let Ok(hidden) = FindWindowW(CLASS, None) else {
+        let Ok(hidden) = FindWindowW(class(), None) else {
             return false;
         };
         let mut pid = 0;
@@ -149,8 +190,8 @@ fn listen(sender: UnboundedSender<Signal>) {
     };
     HIDDEN.store(hidden.0 as isize, Ordering::Release);
     let _ = sender.unbounded_send(Signal::Ready {
-        hotkey: register_hotkey(hidden),
-        tray: add_tray_icon(hidden),
+        hotkey: (!is_preview()).then(|| register_hotkey(hidden)).flatten(),
+        tray: !is_preview() && add_tray_icon(hidden),
     });
     SIGNALS.with(|s| s.set(sender).ok());
 
@@ -168,13 +209,24 @@ fn hidden_window() -> windows::core::Result<HWND> {
         RegisterClassW(&WNDCLASSW {
             lpfnWndProc: Some(window_proc),
             hInstance: instance,
-            lpszClassName: CLASS,
+            lpszClassName: class(),
             ..Default::default()
         });
         let (style, title) = (WS_EX_TOOLWINDOW, w!("AnyGuide"));
         let app = Some(instance);
         CreateWindowExW(
-            style, CLASS, title, WS_POPUP, 0, 0, 0, 0, None, None, app, None,
+            style,
+            class(),
+            title,
+            WS_POPUP,
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            app,
+            None,
         )
     }
 }

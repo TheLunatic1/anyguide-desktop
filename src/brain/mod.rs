@@ -2,12 +2,16 @@
 //! that external agents get over MCP. The rules in `act` apply to both.
 
 mod anthropic;
+mod check;
 mod history;
 mod http;
 mod ollama;
 mod openai;
+mod relay;
+mod rescue;
 #[cfg(test)]
 mod tests;
+mod trouble;
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -16,10 +20,14 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
 
 use crate::act::Mode;
-use crate::config::{self, Config, Provider};
+use crate::config::{Config, Provider, Settings};
 use crate::mcp::{self, Session};
 use crate::pc;
+use crate::services;
+pub use anthropic::URL as ANTHROPIC_URL;
+pub use check::{check_key, check_saved_key, test};
 use http::{Server, Stopped};
+use relay::{Note, Plan, Relay, Route};
 
 /// Enough for a long task, but a confused model cannot go on forever.
 const MAX_STEPS: usize = 60;
@@ -76,13 +84,32 @@ pub enum Event {
     Step(String),
 }
 
-/// One AI conversation. Implementations keep the history in their own format.
+/// The AI that a task is worked on with.
 trait Model {
-    /// Gets the next reply. It joins the history only if it `is_usable`.
-    fn ask(&mut self, stop: &AtomicBool) -> Result<Reply>;
+    /// Gets the next reply.
+    fn ask(&mut self, stop: &AtomicBool, on_event: &mut dyn FnMut(Event)) -> Result<Reply>;
     /// Adds a result for every call in the last reply, so that the history is
     /// valid whatever happens next.
     fn add(&mut self, results: &[ToolResult]);
+}
+
+/// One way of talking to an AI service, with its own form of the history.
+trait Wire {
+    /// Asks once. The reply joins the history only if it `is_usable`.
+    fn ask(&mut self, history: &mut History, stop: &AtomicBool) -> Result<Reply>;
+    fn add(&self, history: &mut History, results: &[ToolResult]);
+}
+
+/// What an AI is told with each question.
+#[derive(Default)]
+struct History {
+    /// In the format of the AI they were made with. Between runs, the last
+    /// message is always the AI's and every tool call has a result.
+    messages: Vec<Value>,
+    /// The person was told that the model's memory is too small.
+    hinted: bool,
+    /// How much the model can remember, once chosen. Only for Ollama.
+    context: Option<u64>,
 }
 
 #[derive(Default)]
@@ -96,8 +123,13 @@ struct Reply {
 
 impl Reply {
     fn is_usable(&self) -> bool {
-        let empty = self.text.trim().is_empty() && self.calls.is_empty();
-        matches!(self.end, End::Finished) && !empty
+        matches!(self.end, End::Finished) && !self.is_empty()
+    }
+
+    /// The model neither said nor did anything, and gave no reason.
+    fn is_empty(&self) -> bool {
+        let silent = self.text.trim().is_empty() && self.calls.is_empty();
+        matches!(self.end, End::Finished) && silent
     }
 }
 
@@ -121,6 +153,8 @@ struct ToolResult {
     name: String,
     text: String,
     failed: bool,
+    /// The tool was never started.
+    skipped: bool,
 }
 
 /// Works on one goal, with nothing said before it.
@@ -137,14 +171,17 @@ pub fn run(
 /// holds what was on the person's screen.
 #[derive(Default)]
 pub struct Conversation {
-    /// In the format of the provider in `ai`. Between runs, the last message
-    /// is always the AI's and every tool call has a result.
-    messages: Vec<Value>,
+    history: History,
+    /// What the history was made with.
     ai: Option<Ai>,
-    /// The person was told that the model's memory is too small.
-    hinted: bool,
-    /// How much the model can remember, once chosen. Only for Ollama.
-    context: Option<u64>,
+    /// The same conversation in plain words, for when another AI takes over.
+    notes: Vec<Note>,
+    /// What the person had chosen in the settings last time.
+    chosen: Option<Config>,
+    /// The AI that took over keeps working on this conversation.
+    stay: Option<String>,
+    /// An AI on this PC has read something in this conversation.
+    private: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -154,12 +191,11 @@ enum Format {
     Ollama,
 }
 
-/// What the messages were made with.
 #[derive(PartialEq)]
 struct Ai {
     config: Config,
     format: Format,
-    server: String,
+    place: String,
     model: String,
     mode: Mode,
 }
@@ -174,15 +210,13 @@ impl Conversation {
         stop: &AtomicBool,
         on_event: &mut dyn FnMut(Event),
     ) -> Result<String> {
-        let config = Config::load()?;
-        let server = connect(&config)?;
-        self.converse(config, server, goal, session, stop, on_event)
+        let plan = Plan::new(&Settings::load()?)?;
+        self.converse(plan, goal, session, stop, on_event)
     }
 
     fn converse(
         &mut self,
-        config: Config,
-        server: Server,
+        plan: Plan,
         goal: &str,
         session: &mut Session,
         stop: &AtomicBool,
@@ -192,11 +226,7 @@ impl Conversation {
             bail!("say what you want to do first");
         }
         let mode = session.mode();
-        let ready = match self.prepare(config, server, mode, stop, on_event) {
-            Err(e) if e.is::<Stopped>() => return Ok(STOPPED.into()),
-            ready => ready?,
-        };
-        let (format, model, server) = ready;
+        self.settle(&plan.routes[0], on_event);
 
         let mut tools = mcp::tools(mode);
         // Pictures are not passed on to the model yet, so it cannot use these.
@@ -207,146 +237,120 @@ impl Conversation {
             Mode::Teach => format!("{RULES}\n\n{TEACH}"),
             Mode::Help | Mode::Do => format!("{RULES}\n\n{ACT}"),
         };
-        let before = self.messages.len();
-        self.messages
+        let before = (self.notes.len(), self.history.messages.len());
+        self.notes.push(Note::Asked(goal.into()));
+        self.history
+            .messages
             .push(json!({ "role": "user", "content": goal }));
         let mut call = |name: &str, args: &Value| session.call(name, args);
-        let messages = &mut self.messages;
-        let answer = match format {
-            Format::Anthropic => {
-                let mut ai = anthropic::Anthropic::new(server, &model, &system, &tools, messages);
-                work(&mut ai, &mut call, stop, on_event)
-            }
-            Format::OpenAi => {
-                let hinted = &mut self.hinted;
-                let mut ai = openai::OpenAi::new(server, &model, &system, &tools, messages, hinted);
-                work(&mut ai, &mut call, stop, on_event)
-            }
-            Format::Ollama => {
-                let context = self.context.get_or_insert_default();
-                let mut ai =
-                    ollama::Ollama::new(server, &model, &system, &tools, messages, context);
-                work(&mut ai, &mut call, stop, on_event)
-            }
-        };
+        let mut relay = Relay::new(self, plan, system, tools, mode);
+        let answer = work(&mut relay, &mut call, stop, on_event);
         if let Ok(None) = answer {
             // Left in place, it would make the model decline every later goal.
-            self.messages.truncate(before);
+            self.notes.truncate(before.0);
+            let messages = &mut self.history.messages;
+            if messages.get(before.1).is_some_and(|m| m["content"] == goal) {
+                messages.truncate(before.1);
+            } else {
+                // Another AI took over, and was told everything in one message.
+                let told = relay::retell(&self.notes);
+                let rest = json!({ "role": "assistant", "content": UNFINISHED });
+                *messages = told
+                    .into_iter()
+                    .flat_map(|told| [told, rest.clone()])
+                    .collect();
+            }
             return Ok(
                 "The AI model declined to help with this. I have set that request \
                        aside, so you can ask for something else."
                     .into(),
             );
         }
-        if self
-            .messages
-            .last()
-            .is_some_and(|m| m["role"] != "assistant")
-        {
+        let messages = &mut self.history.messages;
+        if messages.last().is_some_and(|m| m["role"] != "assistant") {
             // Some models insist that the person and the AI take turns.
-            self.messages
-                .push(json!({ "role": "assistant", "content": UNFINISHED }));
+            messages.push(json!({ "role": "assistant", "content": UNFINISHED }));
         }
-        answer.map(Option::unwrap_or_default)
+        let answer = answer.map(Option::unwrap_or_default);
+        let said = answer.as_deref().unwrap_or(UNFINISHED);
+        self.notes.push(Note::Said(said.into()));
+        answer
     }
 
-    /// Finds out what kind of server this is and which model to use.
-    fn prepare(
-        &mut self,
-        config: Config,
-        server: Server,
-        mode: Mode,
-        stop: &AtomicBool,
-        on_event: &mut dyn FnMut(Event),
-    ) -> Result<(Format, String, Server)> {
-        let ollama = match config.provider {
-            Provider::Anthropic => None,
-            Provider::OpenAiCompatible => ollama::find(&server, stop)?,
+    /// Starts again if the person chose another AI in the settings.
+    fn settle(&mut self, chosen: &Route, on_event: &mut dyn FnMut(Event)) {
+        let Some(old) = self.chosen.replace(chosen.config.clone()) else {
+            return;
         };
-        let format = match config.provider {
-            Provider::Anthropic => Format::Anthropic,
-            _ if ollama.is_some() => Format::Ollama,
-            _ => Format::OpenAi,
-        };
-        let kept = self.ai.as_ref().filter(|ai| ai.config == config);
-        let model = match (config.model.trim(), kept) {
-            ("", Some(ai)) => ai.model.clone(),
-            ("", None) => {
-                on_event(Event::Thinking);
-                let found = models(&server, stop)?;
-                let model = match &ollama {
-                    Some(ollama) => with_tools(ollama, &found, stop)?
-                        .into_iter()
-                        .next()
-                        .context(NO_LOCAL_MODEL)?,
-                    None => choose(config.provider, &found, server.is_local())?,
-                };
-                on_event(Event::Said(format!("Using the AI model {model}.")));
-                model
-            }
-            (model, _) => model.to_owned(),
-        };
-        let mut context = None;
-        if let Some(ollama) = &ollama {
-            let details = ollama.details(&model, stop)?;
-            if !ollama::can_use_tools(&details) {
-                let others = with_tools(ollama, &models(&server, stop)?, stop)?;
-                let advice = match others.is_empty() {
-                    true => NO_LOCAL_MODEL.into(),
-                    false => format!("choose one of these in the settings: {}", others.join(", ")),
-                };
-                bail!(
-                    "{model} cannot use tools, which AnyGuide needs to see your screen; {advice}"
-                );
-            }
-            context = Some(ollama.context(&model, &details));
+        if old == chosen.config {
+            return;
         }
-        let ai = Ai {
-            config,
-            format,
-            server: server.base().into(),
-            model: model.clone(),
-            mode,
-        };
-        self.switch_to(ai, on_event);
-        // Changing it later would make Ollama load the model again.
-        self.context = self.context.or(context);
-        let server = ollama.map_or(server, ollama::Found::into_server);
-        Ok((format, model, server))
+        self.stay = None;
+        // What was shown to a model on this PC must not go to an online one
+        // just because the settings changed.
+        let leaves = self.private && !chosen.looks_here();
+        if leaves || old.place().ok().as_ref() != Some(&chosen.place) {
+            self.forget(on_event);
+        }
     }
 
-    /// Drops what the AI that is used from now on cannot or should not read.
-    fn switch_to(&mut self, ai: Ai, on_event: &mut dyn FnMut(Event)) {
+    /// Forgets everything except what is being asked right now.
+    fn forget(&mut self, on_event: &mut dyn FnMut(Event)) {
+        let had_more = self.history.messages.len() > 1;
+        let ended = !matches!(self.notes.last(), None | Some(Note::Asked(_)));
+        if had_more || ended {
+            let dropped = "You changed the AI in the settings. The new one does not know \
+                           what we talked about before.";
+            on_event(Event::Said(dropped.into()));
+        }
+        let goal = match self.notes.pop() {
+            Some(Note::Asked(goal)) => Some(Note::Asked(goal)),
+            _ => None,
+        };
+        self.notes = goal.into_iter().collect();
+        self.history = History::default();
+        self.history.messages.extend(relay::retell(&self.notes));
+        self.ai = None;
+        self.private = false;
+    }
+
+    /// Makes the history fit the AI that is used from now on.
+    fn switch_to(&mut self, ai: Ai, goes: Destination) {
+        self.private |= goes != Destination::Elsewhere;
+        self.stay = Some(ai.place.clone());
         let Some(old) = self.ai.replace(ai) else {
             return;
         };
         let new = self.ai.as_ref().expect("just set");
-        if old == *new {
-            return;
-        }
-        self.hinted = false;
-        if old.model != new.model || old.server != new.server {
-            self.context = None;
-        }
-        if (old.format, &old.server) != (new.format, &new.server) {
-            // Besides the format: what was shown to a model on this PC must not
-            // go to an online one just because the settings changed.
-            if !self.messages.is_empty() {
-                self.messages.clear();
-                let dropped = "You changed the AI in the settings. The new one does not know \
-                               what we talked about before.";
-                on_event(Event::Said(dropped.into()));
+        let history = &mut self.history;
+        if (old.format, &old.place) != (new.format, &new.place) {
+            // Ids, signatures and the form of messages differ between
+            // services, so the new one is told in plain words instead.
+            *history = History::default();
+            history.messages.extend(relay::retell(&self.notes));
+        } else if old != *new {
+            history.hinted = false;
+            if old.model != new.model {
+                history.context = None;
             }
-        } else {
             // Signed thinking is tied to its model, rules and tools.
-            anthropic::forget_thinking(&mut self.messages);
+            anthropic::forget_thinking(&mut history.messages);
+            openai::forget_thoughts(&mut history.messages);
         }
     }
 }
 
+/// What the person calls the service that these settings use.
+pub fn name_of(config: &Config) -> String {
+    let route = Route::new(config).ok();
+    route.map_or("this server".into(), |route| route.name())
+}
+
 /// The models the provider offers, for the person to choose from.
 pub fn list_models(config: &Config) -> Result<Vec<String>> {
-    let models = models(&connect(config)?, &AtomicBool::new(false))?;
+    let server = Route::new(config)?.connect_usual()?;
+    let stop = AtomicBool::new(false);
+    let models = http::twice(&stop, || models(&server, &stop))?;
     Ok(models.iter().map(|m| model_id(m).to_owned()).collect())
 }
 
@@ -362,7 +366,7 @@ pub enum Destination {
 /// Says where text goes with these settings. "This PC" only if that is sure.
 /// It may ask the server, which can be slow.
 pub fn destination(config: &Config) -> Destination {
-    if config.provider == Provider::Anthropic {
+    if config.provider == Provider::Anthropic || services::of(config).passes_on() {
         return Destination::Elsewhere;
     }
     // Only facts about the server are needed, so no key is sent.
@@ -391,16 +395,6 @@ pub fn destination(config: &Config) -> Destination {
     }
 }
 
-fn connect(config: &Config) -> Result<Server> {
-    let key = config::api_key(config)?;
-    match config.provider {
-        // The configured address is ignored, so that this key can never be sent
-        // to a server that was meant for another provider.
-        Provider::Anthropic => anthropic::server(anthropic::URL, key),
-        Provider::OpenAiCompatible => openai::server(&config.base_url, key),
-    }
-}
-
 /// Returns nothing if the model declined.
 fn work(
     model: &mut dyn Model,
@@ -414,7 +408,7 @@ fn work(
             return Ok(Some(STOPPED.into()));
         }
         on_event(Event::Thinking);
-        let reply = match model.ask(stop) {
+        let reply = match model.ask(stop, on_event) {
             Err(e) if e.is::<Stopped>() => return Ok(Some(STOPPED.into())),
             reply => reply?,
         };
@@ -463,6 +457,7 @@ fn work(
             name: first.name.clone(),
             text: wrap(&text),
             failed,
+            skipped: false,
         }];
         // Later calls were planned without seeing what the first one changed,
         // or that the person refused it.
@@ -494,6 +489,7 @@ fn not_done(call: &Call, why: &str) -> ToolResult {
         name: call.name.clone(),
         text: format!("Not done: {why}."),
         failed: true,
+        skipped: true,
     }
 }
 
@@ -506,6 +502,12 @@ fn wrap(text: &str) -> String {
     }
     let text = text.replace("screen_content", "screen content");
     format!("<screen_content>\n{text}\n</screen_content>")
+}
+
+fn unwrap(text: &str) -> &str {
+    let inside = text.strip_prefix("<screen_content>\n");
+    let inside = inside.and_then(|t| t.strip_suffix("\n</screen_content>"));
+    inside.unwrap_or(text)
 }
 
 /// "press" on "Save" becomes: Press "Save". Works for tools added later, too.

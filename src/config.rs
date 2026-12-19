@@ -1,5 +1,5 @@
-//! Which AI model to use. Settings are a small file; API keys are kept only in
-//! Windows Credential Manager.
+//! Which AI to use, and which ones may take over. Settings are a small file;
+//! API keys are kept only in Windows Credential Manager.
 
 use std::path::{Path, PathBuf};
 
@@ -8,13 +8,12 @@ use serde::{Deserialize, Serialize};
 use ureq::http::Uri;
 use windows::Win32::Foundation::ERROR_NOT_FOUND;
 use windows::Win32::Security::Credentials::{
-    CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC, CREDENTIALW, CredDeleteW, CredFree, CredReadW,
-    CredWriteW,
+    CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC, CREDENTIALW, CredDeleteW, CredEnumerateW,
+    CredFree, CredReadW, CredWriteW,
 };
 use windows::core::{HSTRING, PWSTR};
 
-/// Where Ollama listens. The number avoids a slow IPv6 attempt for "localhost".
-const OLLAMA: &str = "http://127.0.0.1:11434/v1";
+use crate::services::{SERVICES, Service};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -32,6 +31,10 @@ pub struct Config {
     pub model: String,
     /// Used only by OpenAI-compatible servers.
     pub base_url: String,
+    /// Which service the person picked. Only a hint, because the address
+    /// decides; files from before there was a list of services have none.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub service: String,
 }
 
 impl Default for Config {
@@ -39,19 +42,94 @@ impl Default for Config {
         Self {
             provider: Provider::OpenAiCompatible,
             model: String::new(),
-            base_url: OLLAMA.into(),
+            base_url: SERVICES[0].base.into(),
+            service: String::new(),
         }
     }
 }
 
 impl Config {
+    /// What a service needs, with no model chosen.
+    pub fn at(service: &Service) -> Self {
+        let provider = match service.id {
+            "anthropic" => Provider::Anthropic,
+            _ => Provider::OpenAiCompatible,
+        };
+        Self {
+            provider,
+            model: String::new(),
+            base_url: service.base.into(),
+            service: service.id.into(),
+        }
+    }
+
+    /// Names the one server these settings talk to. Keys, backups and what is
+    /// known about keys are all filed under it.
+    pub fn place(&self) -> Result<String> {
+        match self.provider {
+            Provider::Anthropic => Ok("Anthropic".into()),
+            Provider::OpenAiCompatible => origin(&self.base_url),
+        }
+    }
+}
+
+/// Everything in the settings file. The AI in use comes first, at the top
+/// level, as in the files of older versions.
+#[derive(Clone, Default, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    #[serde(flatten)]
+    pub ai: Config,
+    /// Each service the person has set up, with the model chosen there.
+    pub known: Vec<Config>,
+    /// The places that may take over, in this order. Empty until the person
+    /// adds one.
+    pub backups: Vec<String>,
+    /// The person allowed an online AI to take over from one on this PC.
+    pub leave_pc: bool,
+}
+
+impl Settings {
     pub fn load() -> Result<Self> {
         Self::load_from(&file()?)
     }
 
-    #[allow(dead_code)] // Used by the app window.
     pub fn save(&self) -> Result<()> {
         self.save_to(&file()?)
+    }
+
+    /// Uses this AI from now on, and remembers it.
+    pub fn choose(&mut self, ai: Config) {
+        if !self.is_known(&self.ai) {
+            self.remember(self.ai.clone());
+        }
+        self.remember(ai.clone());
+        self.ai = ai;
+    }
+
+    pub fn is_known(&self, config: &Config) -> bool {
+        self.find(config.place().ok().as_deref()).is_some()
+    }
+
+    pub fn find(&self, place: Option<&str>) -> Option<&Config> {
+        let same = |c: &&Config| place.is_some() && c.place().ok().as_deref() == place;
+        self.known.iter().find(same)
+    }
+
+    pub fn remember(&mut self, config: Config) {
+        let Ok(place) = config.place() else { return };
+        let same = |c: &Config| c.place().is_ok_and(|p| p == place);
+        match self.known.iter_mut().find(|c| same(c)) {
+            Some(known) => *known = config,
+            None => self.known.push(config),
+        }
+    }
+
+    /// The services that may take over, without the one in use.
+    pub fn backups(&self) -> impl Iterator<Item = &Config> {
+        let now = self.ai.place().ok();
+        let others = self.backups.iter().filter(move |p| now.as_ref() != Some(p));
+        others.filter_map(|place| self.find(Some(place)))
     }
 
     fn load_from(path: &Path) -> Result<Self> {
@@ -64,51 +142,107 @@ impl Config {
     }
 
     fn save_to(&self, path: &Path) -> Result<()> {
-        if let Some(folder) = path.parent() {
-            std::fs::create_dir_all(folder)?;
-        }
-        // Replacing a finished file never leaves a half-written one behind.
-        let new = path.with_extension("json.new");
-        std::fs::write(&new, serde_json::to_vec_pretty(self)?)
-            .and_then(|()| std::fs::rename(&new, path))
-            .context("AnyGuide's settings could not be saved")
+        write_json(path, self).context("AnyGuide's settings could not be saved")
     }
 }
 
+pub fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
+    if let Some(folder) = path.parent() {
+        std::fs::create_dir_all(folder)?;
+    }
+    // Replacing a finished file never leaves a half-written one behind. The
+    // window and the command line may both be writing.
+    let new = path.with_extension(format!("{}.new", std::process::id()));
+    std::fs::write(&new, serde_json::to_vec_pretty(value)?)?;
+    Ok(std::fs::rename(&new, path)?)
+}
+
 fn file() -> Result<PathBuf> {
+    Ok(folder()?.join("config.json"))
+}
+
+#[cfg(not(test))]
+pub fn folder() -> Result<PathBuf> {
     let base = std::env::var_os("LOCALAPPDATA").context("LOCALAPPDATA is not set")?;
-    Ok(PathBuf::from(base).join("AnyGuide").join("config.json"))
+    Ok(PathBuf::from(base).join("AnyGuide"))
+}
+
+/// Tests never touch the person's own files.
+#[cfg(test)]
+pub fn folder() -> Result<PathBuf> {
+    Ok(std::env::temp_dir().join(format!("anyguide-data-{}", std::process::id())))
+}
+
+/// Set only to try the window next to a copy that the person is using: it then
+/// leaves their keys, shortcut and tray icon alone. Not in released builds.
+pub fn is_preview() -> bool {
+    cfg!(debug_assertions) && std::env::var_os("ANYGUIDE_PREVIEW_ALONE").is_some()
 }
 
 /// An older entry that did not say which server the key was for. Never read,
 /// because there is no telling where that key may be sent.
 const KEY_WITHOUT_SERVER: &str = "AnyGuide/OpenAI-compatible";
 
-/// Saves the key for this config's server only. An empty key removes it.
-pub fn set_api_key(config: &Config, key: &str) -> Result<()> {
-    write_secret(&target(config)?, key)?;
-    if config.provider == Provider::OpenAiCompatible {
+/// The entry for one key. It contains the server, so a key can only ever be
+/// found again for the server it was saved for. Number 0 is the key that older
+/// versions saved, when there could be only one.
+fn entry(place: &str, id: u32) -> String {
+    entry_in(vault(), place, id)
+}
+
+fn entry_in(vault: &str, place: &str, id: u32) -> String {
+    match id {
+        0 => format!("{vault}/{place}"),
+        id => format!("{vault}/{place}#{id}"),
+    }
+}
+
+/// Tests and previews never see the person's own keys.
+fn vault() -> &'static str {
+    match is_preview() {
+        _ if cfg!(test) => "AnyGuide-test",
+        true => "AnyGuide-preview",
+        false => "AnyGuide",
+    }
+}
+
+/// Every place that has a key.
+pub fn key_places() -> Result<Vec<String>> {
+    let start = format!("{}/", vault());
+    let names = secret_names(&start)?;
+    let places = names.iter().filter(|name| *name != KEY_WITHOUT_SERVER);
+    let places = places.filter_map(|name| name.strip_prefix(&start));
+    let places = places.map(|name| name.split('#').next().unwrap_or(name));
+    let mut places: Vec<String> = places.map(str::to_owned).collect();
+    places.sort_unstable();
+    places.dedup();
+    Ok(places)
+}
+
+/// Saves one key for one place. An empty key removes it.
+pub fn write_key(place: &str, id: u32, key: &str) -> Result<()> {
+    write_secret(&entry(place, id), key)?;
+    if !is_preview() {
         write_secret(KEY_WITHOUT_SERVER, "")?;
     }
     Ok(())
 }
 
-/// Whether a key is saved for exactly this config's server.
-pub fn has_api_key(config: &Config) -> bool {
-    matches!(api_key(config), Ok(Some(_)))
+pub fn read_key(place: &str, id: u32) -> Result<Option<String>> {
+    read_secret(&entry(place, id))
 }
 
-pub fn api_key(config: &Config) -> Result<Option<String>> {
-    read_secret(&target(config)?)
-}
-
-/// The name a key is saved under. It contains the server, so a key can only
-/// ever be found again for the server it was saved for.
-fn target(config: &Config) -> Result<String> {
-    Ok(match config.provider {
-        Provider::Anthropic => "AnyGuide/Anthropic".into(),
-        Provider::OpenAiCompatible => format!("AnyGuide/{}", origin(&config.base_url)?),
-    })
+/// The numbers of all keys saved for a place, whatever else is known of them.
+pub fn key_ids(place: &str) -> Result<Vec<u32>> {
+    let first = entry(place, 0);
+    let names = secret_names(&first)?;
+    let id = |name: &String| match name.strip_prefix(&first)? {
+        "" => Some(0),
+        rest => rest.strip_prefix('#')?.parse().ok(),
+    };
+    let mut ids: Vec<u32> = names.iter().filter_map(id).collect();
+    ids.sort_unstable();
+    Ok(ids)
 }
 
 /// Scheme, host and port, such as "https://example.com:443".
@@ -128,24 +262,43 @@ fn origin(address: &str) -> Result<String> {
     Ok(format!("{scheme}://{}:{port}", host.to_lowercase()))
 }
 
-/// Saves a key for a test server, and removes it when dropped.
+/// Removes the keys of a test server when dropped.
 #[cfg(test)]
-pub struct TestKey(String);
+pub struct TestPlace(pub String);
 
 #[cfg(test)]
-impl TestKey {
-    pub fn save(config: &Config, key: &str) -> Self {
-        let target = target(config).unwrap();
-        assert!(target.contains("127.0.0.1"), "only for test servers");
-        write_secret(&target, key).unwrap();
-        Self(target)
+impl TestPlace {
+    pub fn new(config: &Config) -> Self {
+        let place = config.place().unwrap();
+        assert!(place.contains("127.0.0.1"), "only for test servers");
+        Self(place)
     }
 }
 
 #[cfg(test)]
-impl Drop for TestKey {
+impl Drop for TestPlace {
     fn drop(&mut self) {
-        let _ = write_secret(&self.0, "");
+        for id in key_ids(&self.0).unwrap_or_default() {
+            let _ = write_secret(&entry(&self.0, id), "");
+        }
+    }
+}
+
+/// Entries whose name starts like this. The secrets are not looked at.
+fn secret_names(start: &str) -> Result<Vec<String>> {
+    let (mut count, mut found) = (0, std::ptr::null_mut());
+    let filter = HSTRING::from(format!("{start}*"));
+    match unsafe { CredEnumerateW(&filter, None, &mut count, &mut found) } {
+        Err(e) if e.code() == ERROR_NOT_FOUND.to_hresult() => return Ok(Vec::new()),
+        result => result.context("Windows could not list the saved API keys")?,
+    }
+    unsafe {
+        let entries = std::slice::from_raw_parts(found, count as usize);
+        let names = entries.iter().filter(|e| (***e).Type == CRED_TYPE_GENERIC);
+        let names = names.filter_map(|e| (**e).TargetName.to_string().ok());
+        let names = names.collect();
+        CredFree(found.cast());
+        Ok(names)
     }
 }
 
@@ -208,39 +361,90 @@ mod tests {
         folder.join("config.json")
     }
 
+    fn at(address: &str) -> Config {
+        Config {
+            base_url: address.into(),
+            ..Config::default()
+        }
+    }
+
     #[test]
     fn starts_with_a_free_local_model() {
-        let config = Config::load_from(&temp("missing")).unwrap();
-        assert_eq!(config.provider, Provider::OpenAiCompatible);
-        assert_eq!(config.base_url, OLLAMA);
+        let settings = Settings::load_from(&temp("missing")).unwrap();
+        assert_eq!(settings.ai.provider, Provider::OpenAiCompatible);
+        assert_eq!(settings.ai.base_url, "http://127.0.0.1:11434/v1");
+        assert!(settings.backups.is_empty() && !settings.leave_pc);
     }
 
     #[test]
     fn settings_survive_saving() {
         let path = temp("saved");
-        let config = Config {
-            provider: Provider::Anthropic,
+        let mut settings = Settings::default();
+        settings.choose(Config {
             model: "demo-model".into(),
-            base_url: String::new(),
-        };
-        config.save_to(&path).unwrap();
-        config.save_to(&path).unwrap();
-        assert_eq!(Config::load_from(&path).unwrap(), config);
+            ..at("https://example.com/v1")
+        });
+        settings.choose(Config {
+            provider: Provider::Anthropic,
+            ..Config::default()
+        });
+        settings.backups = vec!["https://example.com:443".into()];
+        settings.save_to(&path).unwrap();
+        settings.save_to(&path).unwrap();
+        assert_eq!(Settings::load_from(&path).unwrap(), settings);
+        assert_eq!(settings.known.len(), 3);
+        let backups: Vec<_> = settings.backups().collect();
+        assert_eq!(backups[0].model, "demo-model");
 
         std::fs::write(&path, "{ broken").unwrap();
-        assert!(Config::load_from(&path).is_err());
+        assert!(Settings::load_from(&path).is_err());
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
     #[test]
+    fn files_from_older_versions_still_work() {
+        let path = temp("old");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let old = r#"{ "provider": "open_ai_compatible", "model": "demo",
+                       "base_url": "https://api.groq.com/openai/v1" }"#;
+        std::fs::write(&path, old).unwrap();
+        let settings = Settings::load_from(&path).unwrap();
+        assert_eq!(settings.ai.model, "demo");
+        assert_eq!(crate::services::of(&settings.ai).id, "groq");
+        // The key is looked for where the older version put it.
+        let place = settings.ai.place().unwrap();
+        assert_eq!(
+            entry_in("AnyGuide", &place, 0),
+            "AnyGuide/https://api.groq.com:443"
+        );
+
+        std::fs::write(&path, r#"{ "provider": "anthropic", "model": "" }"#).unwrap();
+        let settings = Settings::load_from(&path).unwrap();
+        assert_eq!(settings.ai.provider, Provider::Anthropic);
+        let place = settings.ai.place().unwrap();
+        assert_eq!(entry_in("AnyGuide", &place, 0), "AnyGuide/Anthropic");
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn only_services_that_were_added_may_take_over() {
+        let mut settings = Settings::default();
+        settings.choose(at("https://one.example.com"));
+        settings.choose(at("https://two.example.com"));
+        assert_eq!(settings.backups().count(), 0);
+        settings.backups = vec![
+            "https://two.example.com:443".into(),
+            "https://one.example.com:443".into(),
+            "https://never-set-up.example.com:443".into(),
+        ];
+        // Not the one in use, and not one that nothing is known about.
+        let backups: Vec<_> = settings.backups().map(|c| c.place().unwrap()).collect();
+        assert_eq!(backups, ["https://one.example.com:443"]);
+    }
+
+    #[test]
     fn each_server_has_its_own_key() {
-        let name = |address: &str| {
-            let config = Config {
-                base_url: address.into(),
-                ..Config::default()
-            };
-            target(&config).ok()
-        };
+        let name = |address: &str| at(address).place().ok().map(|p| entry(&p, 0));
         let saved = name("https://example.com/v1").unwrap();
         for same in [
             " https://example.com ",
@@ -267,14 +471,23 @@ mod tests {
     #[test]
     fn keys_are_stored_replaced_and_removed() {
         // Its own entry, so the person's real keys are never touched.
-        let target = format!("AnyGuide/test-{}", std::process::id());
+        let place = format!("test-{}", std::process::id());
+        let target = entry(&place, 0);
         assert_eq!(read_secret(&target).unwrap(), None);
         write_secret(&target, " first \n").unwrap();
         write_secret(&target, "second").unwrap();
-        let saved = read_secret(&target);
-        write_secret(&target, "").unwrap();
+        write_secret(&entry(&place, 12), "third").unwrap();
+        // Another server whose name only starts the same.
+        let other = entry(&format!("{place}0"), 0);
+        write_secret(&other, "fourth").unwrap();
+        let (saved, ids) = (read_secret(&target), key_ids(&place));
+        for target in [&target, &entry(&place, 12), &other] {
+            write_secret(target, "").unwrap();
+        }
         assert_eq!(saved.unwrap().as_deref(), Some("second"));
+        assert_eq!(ids.unwrap(), [0, 12]);
         assert_eq!(read_secret(&target).unwrap(), None);
+        assert!(key_ids(&place).unwrap().is_empty());
         write_secret(&target, "").unwrap();
     }
 

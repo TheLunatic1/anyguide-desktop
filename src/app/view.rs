@@ -3,7 +3,6 @@
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
-use gpui_kit::component::select::Select;
 use gpui_kit::component::{Disableable as _, Icon, Selectable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -12,16 +11,16 @@ use gpui_kit::{
     div, px,
 };
 
-use super::ai::Ai;
 use super::look::{self, Colors, hsla};
-use super::state::{self, Job, Line, MODES, Models, Screen, Settings, State, Status};
+use super::state::{self, Job, Line, MODES, Screen, State, Status};
 use super::{App, Strip};
 use crate::act::Mode;
-use crate::brain::Destination;
 
 const BAR: f32 = 22.;
-const BODY: f32 = 16.;
+pub(super) const BODY: f32 = 16.;
 pub(super) const SMALL: f32 = 15.;
+/// The height of the line of buttons under the settings.
+pub(super) const FOOT: f32 = 60.;
 
 impl Render for App {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -32,11 +31,24 @@ impl Render for App {
             Screen::Home => self.home(c, cx),
             Screen::Settings => self.settings(c, cx),
             Screen::Connect => self.connect_screen(c, cx),
+            Screen::Keys => self.keys_screen(c, cx),
+            Screen::Backups => self.backups_screen(c, cx),
         };
+        // Always in sight, however long the screen is.
+        let foot = (self.state.screen == Screen::Settings).then(|| self.settings_foot(c, cx));
+        let below = if foot.is_some() { FOOT } else { 0. };
+        let content = div()
+            .id("content")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .child(screen)
+            .child(measure(self.fit.clone(), below, cx.weak_entity()));
         div()
             .id("anyguide")
             .size_full()
-            .overflow_y_scroll()
+            .flex()
+            .flex_col()
             .bg(hsla(c.face))
             .text_color(hsla(c.text))
             .text_size(px(BODY))
@@ -58,8 +70,8 @@ impl Render for App {
                 app.step_mode(by, cx);
                 cx.stop_propagation();
             }))
-            .child(screen)
-            .child(measure(self.fit.clone(), cx.weak_entity()))
+            .child(content)
+            .children(foot)
     }
 }
 
@@ -266,260 +278,6 @@ impl App {
             )
             .child(foot)
             .into_any_element()
-    }
-
-    fn settings(&self, c: Colors, cx: &mut Context<Self>) -> AnyElement {
-        let s = &self.state.settings;
-        let head = div()
-            .flex()
-            .items_center()
-            .gap(px(8.))
-            .h(px(60.))
-            .px(px(12.))
-            .child(
-                Button::new("back")
-                    .ghost()
-                    .icon(Icon::new(IconName::ChevronLeft))
-                    .accessibility_label("Back")
-                    .on_click(cx.listener(|app, _, _, cx| app.show(Screen::Home, cx))),
-            )
-            .child(mark(20.))
-            .child(strong("Settings").text_size(px(18.)));
-
-        let note = s.note.as_ref().map(|note| {
-            div()
-                .mx(px(22.))
-                .mb(px(10.))
-                .p(px(12.))
-                .rounded(px(8.))
-                .bg(hsla(c.pick))
-                .child(note.clone())
-        });
-
-        let choices =
-            [(Ai::Local, "Free, on this PC"), (Ai::Cloud, "Anthropic")].map(|(ai, label)| {
-                let on = s.ai == ai;
-                let button = Button::new(SharedString::from(format!("ai-{label}")))
-                    .label(label)
-                    .selected(on)
-                    .ghost()
-                    .flex_1()
-                    .when_on(on, c.face)
-                    .on_click(cx.listener(move |app, _, _, cx| app.choose_ai(ai, cx)));
-                if on {
-                    button.font_weight(FontWeight::SEMIBOLD)
-                } else {
-                    button
-                }
-            });
-        let ai = div()
-            .flex()
-            .gap(px(3.))
-            .p(px(3.))
-            .rounded(px(9.))
-            .bg(hsla(c.pick))
-            .children(choices);
-        let about_ai = match s.ai {
-            Ai::Local => "Ollama, or any server that works like OpenAI's. No account.",
-            Ai::Cloud => "Needs a key from your Anthropic account. Use costs money.",
-        };
-
-        let mut rows = vec![setting(
-            c,
-            "AI",
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(4.))
-                .child(ai)
-                .child(
-                    div()
-                        .text_size(px(SMALL))
-                        .text_color(hsla(c.soft))
-                        .child(about_ai),
-                )
-                .into_any_element(),
-        )];
-        if s.ai == Ai::Local {
-            let address = Input::new(&self.address)
-                .aria_label("Server address")
-                .line_height(px(BODY * 1.6));
-            rows.push(setting(c, "Server address", address.into_any_element()));
-        }
-        if s.takes_key() {
-            rows.push(self.key_row(c, cx));
-        }
-        rows.push(self.model_row(c, cx));
-        if let Some(hotkey) = self.state.hotkey {
-            let parts: Vec<&str> = hotkey.split(" + ").collect();
-            rows.push(setting(c, "Shortcut", keys(c, &parts)));
-        }
-        let connect = div()
-            .flex()
-            .items_center()
-            .gap(px(12.))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .text_size(px(SMALL))
-                    .text_color(hsla(c.soft))
-                    .child("Let AI apps such as VS Code or Cursor use AnyGuide (MCP)."),
-            )
-            .child(
-                Button::new("connect")
-                    .outline()
-                    .label("Connect")
-                    .accessibility_label("Connect AI apps")
-                    .on_click(cx.listener(|app, _, _, cx| app.show(Screen::Connect, cx))),
-            );
-        rows.push(setting(c, "AI apps", connect.into_any_element()));
-
-        let foot = div()
-            .flex()
-            .items_center()
-            .gap(px(8.))
-            .px(px(22.))
-            .py(px(11.))
-            .border_t_1()
-            .border_color(hsla(c.line))
-            .text_size(px(14.))
-            .text_color(hsla(c.soft))
-            .child(keys(c, &["Esc"]))
-            .child("goes back without saving")
-            .child(div().flex_1())
-            .child(
-                Button::new("save")
-                    .primary()
-                    .label("Save")
-                    .on_click(cx.listener(|app, _, _, cx| app.save(cx))),
-            );
-
-        div()
-            .flex()
-            .flex_col()
-            .child(head)
-            .children(note)
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .px(px(22.))
-                    .py(px(6.))
-                    .border_t_1()
-                    .border_color(hsla(c.line))
-                    .children(rows),
-            )
-            .child(
-                div()
-                    .px(px(22.))
-                    .pt(px(4.))
-                    .pb(px(16.))
-                    .text_size(px(SMALL))
-                    .text_color(hsla(c.soft))
-                    .child(privacy(s)),
-            )
-            .child(foot)
-            .into_any_element()
-    }
-
-    /// The saved key itself is never shown, only that there is one.
-    fn key_row(&self, c: Colors, cx: &mut Context<Self>) -> AnyElement {
-        let s = &self.state.settings;
-        let saved = s.choice().key_saved;
-        let label = match s.ai {
-            Ai::Local => "Key, if needed",
-            Ai::Cloud => "Anthropic key",
-        };
-        let status = if saved {
-            "Saved in Windows. Paste a new one to replace it."
-        } else {
-            "Windows keeps it, not AnyGuide's files."
-        };
-        let remove = saved.then(|| {
-            Button::new("remove-key")
-                .outline()
-                .label("Remove")
-                .on_click(cx.listener(|app, _, _, cx| app.remove_key(cx)))
-        });
-        let entry = div()
-            .flex()
-            .flex_col()
-            .gap(px(4.))
-            .child(
-                div()
-                    .flex()
-                    .gap(px(8.))
-                    .items_center()
-                    .child(
-                        div().flex_1().child(
-                            Input::new(&self.key)
-                                .mask_toggle()
-                                .aria_label(label)
-                                .line_height(px(BODY * 1.6)),
-                        ),
-                    )
-                    .children(remove),
-            )
-            .child(
-                div()
-                    .text_size(px(SMALL))
-                    .text_color(hsla(c.soft))
-                    .child(status),
-            );
-        setting(c, label, entry.into_any_element())
-    }
-
-    fn model_row(&self, c: Colors, cx: &mut Context<Self>) -> AnyElement {
-        let s = &self.state.settings;
-        let (entry, swap): (AnyElement, _) = match &self.models {
-            Some((_, list)) if s.picking() => (
-                Select::new(list)
-                    .accessibility_label("Model")
-                    .into_any_element(),
-                Button::new("swap-model")
-                    .ghost()
-                    .label("Type a name")
-                    .on_click(cx.listener(|app, _, _, cx| app.type_model(cx))),
-            ),
-            _ => (
-                Input::new(&self.model)
-                    .line_height(px(BODY * 1.6))
-                    .aria_label("Model")
-                    .into_any_element(),
-                Button::new("swap-model")
-                    .ghost()
-                    .label("Show list")
-                    .on_click(cx.listener(|app, _, _, cx| app.find_models(cx))),
-            ),
-        };
-        let help = match &s.models {
-            Models::Looking => Some("Looking for models..."),
-            Models::Failed(why) => Some(why.as_str()),
-            Models::Unknown if s.ai == Ai::Cloud && !s.cloud.key_saved => {
-                Some("The list of models can be shown once your key is saved.")
-            }
-            _ => None,
-        };
-        let entry = div()
-            .flex()
-            .flex_col()
-            .gap(px(4.))
-            .child(
-                div()
-                    .flex()
-                    .gap(px(8.))
-                    .items_center()
-                    .child(div().flex_1().min_w_0().child(entry))
-                    .child(swap),
-            )
-            .children(help.map(|help| {
-                div()
-                    .text_size(px(SMALL))
-                    .text_color(hsla(c.soft))
-                    .child(help.to_string())
-            }));
-        setting(c, "Model", entry.into_any_element())
     }
 }
 
@@ -777,30 +535,15 @@ fn reopen_hint(state: &State, c: Colors) -> AnyElement {
     }
 }
 
-fn privacy(s: &Settings) -> &'static str {
-    match s.ai {
-        Ai::Local if !s.local.stays_here() => "What AnyGuide reads is sent to this server.",
-        Ai::Local => match s.destination {
-            Destination::ThisPc => "What AnyGuide reads stays on this PC.",
-            Destination::Elsewhere => {
-                "This model runs online. What AnyGuide reads is sent over the internet."
-            }
-            Destination::Unknown => {
-                "What AnyGuide reads goes to this server. It may send it on over the internet."
-            }
-        },
-        Ai::Cloud => "What AnyGuide reads is sent to Anthropic. Windows keeps your key.",
-    }
-}
-
-/// Notes where the content ends, so the window can be made just that tall.
+/// Notes where the content ends, with what is `below` it, so the window can be made just that tall.
 fn measure(
     fit: std::rc::Rc<std::cell::Cell<f32>>,
+    below: f32,
     app: gpui_kit::WeakEntity<App>,
 ) -> impl IntoElement {
     gpui_kit::canvas(
         move |bounds, _, cx| {
-            let end = f32::from(bounds.origin.y).round();
+            let end = f32::from(bounds.origin.y).round() + below;
             if fit.get() != end {
                 fit.set(end);
                 // Drawn again, at the new size.
@@ -814,7 +557,7 @@ fn measure(
 }
 
 /// A label and its control, one row of the settings.
-pub(super) fn setting(c: Colors, label: &'static str, control: AnyElement) -> AnyElement {
+pub(super) fn setting(c: Colors, label: &str, control: AnyElement) -> AnyElement {
     div()
         .flex()
         .items_center()
@@ -823,12 +566,17 @@ pub(super) fn setting(c: Colors, label: &'static str, control: AnyElement) -> An
         .py(px(8.))
         .border_b_1()
         .border_color(hsla(c.line))
-        .child(div().w(px(150.)).flex_none().child(strong(label)))
+        .child(
+            div()
+                .w(px(150.))
+                .flex_none()
+                .child(strong(label.to_string())),
+        )
         .child(div().flex_1().min_w_0().child(control))
         .into_any_element()
 }
 
-fn keys(c: Colors, names: &[&str]) -> AnyElement {
+pub(super) fn keys(c: Colors, names: &[&str]) -> AnyElement {
     div()
         .flex()
         .gap(px(4.))

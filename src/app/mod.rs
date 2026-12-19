@@ -7,7 +7,10 @@
 mod ai;
 mod connect;
 mod desktop;
+mod keyring;
 mod look;
+mod settings;
+mod setup;
 mod state;
 mod view;
 
@@ -22,6 +25,7 @@ use futures::StreamExt as _;
 use futures::channel::mpsc::unbounded;
 use gpui_kit::component::IndexPath;
 use gpui_kit::component::input::{InputEvent, InputState};
+use gpui_kit::component::searchable_list::SearchableVec;
 use gpui_kit::component::select::{SelectEvent, SelectState};
 use gpui_kit::{
     AnyWindowHandle, App as Gpui, AppContext as _, Bounds, Context, Entity, SharedString,
@@ -35,11 +39,16 @@ use crate::brain::{self, Conversation};
 use crate::mcp::Session;
 use ai::Model;
 use desktop::Signal;
-use state::{Models, Screen, Settings, State};
+use keyring::Then;
+use settings::{Adding, Models, Settings, Test};
+use state::{Screen, State};
 
 /// The window fits its content, between these heights.
 const MIN_HEIGHT: f32 = 160.;
 const MAX_HEIGHT: f32 = 900.;
+
+/// Long lists of models can be searched.
+type ModelList = SearchableVec<SharedString>;
 
 /// The window's title, which other tools find it by.
 const TITLE: &str = "AnyGuide";
@@ -51,8 +60,10 @@ pub struct App {
     key: Entity<InputState>,
     model: Entity<InputState>,
     connect: connect::Connect,
+    /// The name of a key.
+    label: Entity<InputState>,
     /// The list of models, made again for each new list.
-    models: Option<(u32, Entity<SelectState<Vec<SharedString>>>)>,
+    models: Option<(u32, Entity<SelectState<ModelList>>)>,
     main: isize,
     strip: isize,
     /// Whether the main window is on screen and in use.
@@ -61,6 +72,7 @@ pub struct App {
     /// Values for the fields that changed outside them, set on the next draw.
     refill: bool,
     focus_goal: bool,
+    focus_key: bool,
     /// How tall the content was when it was last drawn.
     fit: Rc<Cell<f32>>,
     talk: Arc<Mutex<Talk>>,
@@ -189,25 +201,28 @@ impl App {
         let main = handle_of(window);
         desktop::set_icon(main);
         cx.new(|cx| {
-            let (ai, local, cloud) = ai::load();
-            let state = State::new(welcomed(), Settings::new(ai, local, cloud));
+            let saved = ai::load();
+            let its_keys = ai::keys(&ai::Choice::new(&saved.ai));
+            let state = State::new(welcomed(), Settings::new(saved, its_keys));
             let field = |hint: &str, window: &mut Window, cx: &mut Context<Self>| {
                 let hint = SharedString::from(hint.to_string());
                 cx.new(|cx| InputState::new(window, cx).placeholder(hint))
             };
             let goal = field("What do you want to do?", window, cx);
-            let address = field("http://127.0.0.1:11434/v1", window, cx);
+            let address = field("https://example.com/v1", window, cx);
             let key = cx.new(|cx| {
                 InputState::new(window, cx)
                     .placeholder("Paste your key here")
                     .masked(true)
             });
-            let model = field("Leave empty to let AnyGuide choose", window, cx);
+            let model = field("The name of a model", window, cx);
+            let label = field("A name, such as Work", window, cx);
             let subscriptions = vec![
                 cx.subscribe(&goal, Self::goal_changed),
                 cx.subscribe(&address, Self::address_changed),
                 cx.subscribe(&key, Self::key_changed),
                 cx.subscribe(&model, Self::model_changed),
+                cx.subscribe(&label, Self::label_changed),
                 cx.observe_window_appearance(window, |_, window, cx| {
                     gpui_kit::component::Theme::sync_system_appearance(Some(window), cx);
                 }),
@@ -226,6 +241,7 @@ impl App {
                 key,
                 model,
                 connect: connect::Connect::default(),
+                label,
                 models: None,
                 main,
                 strip: 0,
@@ -233,6 +249,7 @@ impl App {
                 focused: true,
                 refill: true,
                 focus_goal: true,
+                focus_key: false,
                 fit: Rc::default(),
                 stop: Arc::default(),
                 _subscriptions: subscriptions,
@@ -258,9 +275,16 @@ impl App {
         match e {
             InputEvent::Change => {
                 let settings = &mut self.state.settings;
-                settings
-                    .local
-                    .set_address(input.read(cx).value().to_string());
+                let address = input.read(cx).value().to_string();
+                if settings.choice.address == address {
+                    return;
+                }
+                settings.choice.address = address;
+                // Keys belong to one server, and so does a check of one.
+                settings.keys = ai::keys(&settings.choice);
+                settings.attempt += 1;
+                settings.adding = Adding::Typing;
+                settings.test = Test::None;
                 settings.forget_models();
                 settings.forget_destination();
             }
@@ -272,8 +296,26 @@ impl App {
 
     fn key_changed(&mut self, input: Entity<InputState>, e: &InputEvent, cx: &mut Context<Self>) {
         match e {
-            InputEvent::Change => self.state.settings.key = input.read(cx).value().to_string(),
-            InputEvent::PressEnter { .. } => self.save(cx),
+            InputEvent::Change => {
+                let key = input.read(cx).value().to_string();
+                let settings = &mut self.state.settings;
+                if settings.key != key {
+                    settings.key = key;
+                    // A check of the old text says nothing about the new one.
+                    settings.attempt += 1;
+                    settings.adding = Adding::Typing;
+                }
+            }
+            InputEvent::PressEnter { .. } => self.add_key(Then::Stay, cx),
+            _ => return,
+        }
+        cx.notify();
+    }
+
+    fn label_changed(&mut self, input: Entity<InputState>, e: &InputEvent, cx: &mut Context<Self>) {
+        match e {
+            InputEvent::Change => self.state.keys.label = input.read(cx).value().to_string(),
+            InputEvent::PressEnter { .. } => self.rename_key(cx),
             _ => return,
         }
         cx.notify();
@@ -283,7 +325,11 @@ impl App {
         match e {
             InputEvent::Change => {
                 let name = input.read(cx).value().to_string();
-                self.state.settings.choice_mut().model = Model(name);
+                if self.state.settings.choice.model.0 == name {
+                    return;
+                }
+                self.state.settings.choice.model = Model(name);
+                self.state.settings.test = Test::None;
                 self.find_destination(cx);
             }
             InputEvent::PressEnter { .. } => self.save(cx),
@@ -294,8 +340,8 @@ impl App {
 
     fn model_picked(
         &mut self,
-        _: Entity<SelectState<Vec<SharedString>>>,
-        e: &SelectEvent<Vec<SharedString>>,
+        _: Entity<SelectState<ModelList>>,
+        e: &SelectEvent<ModelList>,
         cx: &mut Context<Self>,
     ) {
         let SelectEvent::Confirm(Some(name)) = e else {
@@ -309,7 +355,8 @@ impl App {
             .find(|m| m.to_string() == name.as_ref())
             .cloned();
         if let Some(model) = model {
-            self.state.settings.choice_mut().model = model;
+            self.state.settings.choice.model = model;
+            self.state.settings.test = Test::None;
             self.find_destination(cx);
             cx.notify();
         }
@@ -327,9 +374,10 @@ impl App {
             let s = &self.state;
             let values = [
                 (&self.goal, s.goal.clone()),
-                (&self.address, s.settings.local.address.clone()),
+                (&self.address, s.settings.choice.address.clone()),
                 (&self.key, s.settings.key.clone()),
-                (&self.model, s.settings.choice().model.0.clone()),
+                (&self.model, s.settings.choice.model.0.clone()),
+                (&self.label, s.keys.label.clone()),
             ];
             for (input, value) in values {
                 if input.read(cx).value().as_ref() != value {
@@ -340,14 +388,21 @@ impl App {
         if std::mem::take(&mut self.focus_goal) && self.state.screen == Screen::Home {
             self.goal.update(cx, |input, cx| input.focus(window, cx));
         }
+        if std::mem::take(&mut self.focus_key) {
+            self.key.update(cx, |input, cx| input.focus(window, cx));
+        }
         let settings = &self.state.settings;
         match &settings.models {
             Models::Found(list) if self.models.as_ref().is_none_or(|m| m.0 != settings.lookup) => {
                 let names: Vec<SharedString> = list.iter().map(|m| m.to_string().into()).collect();
-                let chosen = list.iter().position(|m| *m == settings.choice().model);
+                let chosen = list.iter().position(|m| *m == settings.choice.model);
                 let lookup = settings.lookup;
-                let select =
-                    cx.new(|cx| SelectState::new(names, chosen.map(IndexPath::new), window, cx));
+                let searchable = names.len() > 8;
+                let names = SearchableVec::new(names);
+                let select = cx.new(|cx| {
+                    SelectState::new(names, chosen.map(IndexPath::new), window, cx)
+                        .searchable(searchable)
+                });
                 self._subscriptions
                     .push(cx.subscribe(&select, Self::model_picked));
                 self.models = Some((lookup, select));
@@ -361,19 +416,32 @@ impl App {
         if self.state.screen == Screen::Welcome {
             remember_welcome();
         }
-        self.state.screen = screen;
+        let before = std::mem::replace(&mut self.state.screen, screen);
         self.state.settings.note = None;
         // Typed but not saved, so it is not kept.
-        self.state.settings.key.clear();
+        self.state.settings.stop_adding();
         self.refill = true;
         match screen {
             Screen::Settings => {
                 if self.state.job.is_some() {
                     self.open(cx);
                 }
+                // What was filled in survives a look at another screen.
+                if !matches!(before, Screen::Keys | Screen::Backups | Screen::Connect) {
+                    self.state.settings.reset();
+                }
+                self.refresh_keys();
                 self.find_models(cx);
             }
             Screen::Connect => self.connect.open(),
+            Screen::Keys | Screen::Backups => {
+                self.state.keys.open = None;
+                self.state.keys.adding_to = None;
+                self.refresh_keys();
+                if screen == Screen::Keys {
+                    self.check_stale_keys(cx);
+                }
+            }
             _ => self.focus_goal = true,
         }
         cx.notify();
@@ -394,6 +462,9 @@ impl App {
         if self.state.start() {
             self.begin(cx);
         } else if self.state.screen == Screen::Settings {
+            self.state.settings.reset();
+            self.refresh_keys();
+            self.refill = true;
             self.find_models(cx);
         } else {
             self.focus_goal = true;
@@ -422,30 +493,6 @@ impl App {
         self.open(cx);
     }
 
-    pub(super) fn choose_ai(&mut self, ai: ai::Ai, cx: &mut Context<Self>) {
-        let settings = &mut self.state.settings;
-        settings.ai = ai;
-        settings.note = None;
-        settings.key.clear();
-        self.refill = true;
-        self.find_models(cx);
-        cx.notify();
-    }
-
-    pub(super) fn remove_key(&mut self, cx: &mut Context<Self>) {
-        let settings = &mut self.state.settings;
-        match ai::save_key(settings.ai, settings.choice(), "") {
-            Ok(()) => {
-                settings.choice_mut().key_saved = false;
-                settings.ready = false;
-                settings.note = Some("Your key was removed from this PC.".into());
-                settings.forget_models();
-            }
-            Err(error) => settings.note = Some(state::sentence(&error)),
-        }
-        cx.notify();
-    }
-
     pub(super) fn type_model(&mut self, cx: &mut Context<Self>) {
         self.state.settings.typing_model = true;
         self.refill = true;
@@ -456,6 +503,7 @@ impl App {
         match self.state.screen {
             Screen::Settings => self.show(Screen::Home, cx),
             Screen::Connect => self.show(Screen::Settings, cx),
+            Screen::Keys | Screen::Backups => self.show(Screen::Settings, cx),
             Screen::Home if self.state.tray || self.state.hotkey.is_some() => self.hide(cx),
             _ => {}
         }
@@ -553,7 +601,11 @@ impl App {
         if let Some(job) = &mut self.state.job {
             match heard {
                 Heard::Event(event) => job.hear(event),
-                Heard::Ended(result) => job.finish(result),
+                Heard::Ended(result) => {
+                    job.finish(result);
+                    // The task may have found out more about the keys.
+                    self.refresh_keys();
+                }
             }
         }
         cx.notify();
@@ -563,10 +615,10 @@ impl App {
     fn find_destination(&mut self, cx: &mut Context<Self>) {
         let settings = &mut self.state.settings;
         let check = settings.forget_destination();
-        let (ai, choice) = (settings.ai, settings.choice().clone());
+        let choice = settings.choice.clone();
         let asking = cx
             .background_executor()
-            .spawn(async move { ai::destination(ai, &choice) });
+            .spawn(async move { ai::destination(&choice) });
         cx.spawn(async move |this, cx| {
             let found = asking.await;
             let _ = this.update(cx, |app, cx| {
@@ -584,10 +636,10 @@ impl App {
         let Some(lookup) = settings.look_up_models() else {
             return;
         };
-        let (ai, choice) = (settings.ai, settings.choice().clone());
+        let choice = settings.choice.clone();
         let asking = cx
             .background_executor()
-            .spawn(async move { ai::models(ai, &choice) });
+            .spawn(async move { ai::models(&choice) });
         cx.spawn(async move |this, cx| {
             let result = asking.await;
             let _ = this.update(cx, |app, cx| {
@@ -597,31 +649,6 @@ impl App {
         })
         .detach();
         cx.notify();
-    }
-
-    pub(super) fn save(&mut self, cx: &mut Context<Self>) {
-        cx.notify();
-        let settings = &mut self.state.settings;
-        settings.note = None;
-        let key = std::mem::take(&mut settings.key);
-        self.refill = true;
-        if settings.takes_key() && !key.trim().is_empty() {
-            if let Err(error) = ai::save_key(settings.ai, settings.choice(), &key) {
-                settings.note = Some(state::sentence(&error));
-                return;
-            }
-            settings.choice_mut().key_saved = true;
-        }
-        if let Some(missing) = settings.missing() {
-            settings.note = Some(missing.into());
-            return;
-        }
-        if let Err(error) = ai::save(settings.ai, settings.choice()) {
-            settings.note = Some(state::sentence(&error));
-            return;
-        }
-        settings.ready = true;
-        self.show(Screen::Home, cx);
     }
 }
 

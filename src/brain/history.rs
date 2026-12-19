@@ -48,7 +48,11 @@ pub fn trim(messages: &mut [Value], max: usize) -> bool {
 }
 
 pub fn size(message: &Value) -> usize {
-    message["content"].as_str().map_or(0, str::len)
+    text(message).len()
+}
+
+pub fn text(message: &Value) -> &str {
+    message["content"].as_str().unwrap_or_default()
 }
 
 /// Rewrites a list of controls as one short line each, about a third of the

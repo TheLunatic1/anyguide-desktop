@@ -10,6 +10,9 @@ use std::time::{Duration, Instant};
 use serde_json::json;
 
 use super::*;
+use crate::config;
+use crate::keys::{self, Status, Verdict};
+use crate::services::by_id;
 
 struct Fake {
     replies: VecDeque<Reply>,
@@ -17,7 +20,7 @@ struct Fake {
 }
 
 impl Model for Fake {
-    fn ask(&mut self, _stop: &AtomicBool) -> Result<Reply> {
+    fn ask(&mut self, _: &AtomicBool, _: &mut dyn FnMut(Event)) -> Result<Reply> {
         self.replies.pop_front().context("no more replies")
     }
 
@@ -113,7 +116,7 @@ fn stop_comes_before_the_next_model_call() {
 fn stop_comes_before_the_next_tool() {
     struct StopsMeanwhile<'a>(&'a AtomicBool);
     impl Model for StopsMeanwhile<'_> {
-        fn ask(&mut self, _: &AtomicBool) -> Result<Reply> {
+        fn ask(&mut self, _: &AtomicBool, _: &mut dyn FnMut(Event)) -> Result<Reply> {
             self.0.store(true, Ordering::Relaxed);
             Ok(calls(&["press"]))
         }
@@ -266,6 +269,11 @@ fn ask(provider: Provider, base: &str, key: Option<&str>, model: &str) -> Result
 struct Talk {
     conversation: Conversation,
     config: Config,
+    /// Other services, each with the address of a test server.
+    backups: Vec<(Config, String)>,
+    leave_pc: bool,
+    /// The test server that stands in for an online service.
+    base: Option<String>,
     key: Option<String>,
     mode: Mode,
     events: Vec<Event>,
@@ -281,7 +289,11 @@ impl Talk {
                 provider,
                 model: model.into(),
                 base_url: base.into(),
+                ..Config::default()
             },
+            backups: Vec::new(),
+            leave_pc: false,
+            base: None,
             key: (provider == Provider::Anthropic).then(|| "test-key".into()),
             mode: Mode::Teach,
             events: Vec::new(),
@@ -290,12 +302,18 @@ impl Talk {
     }
 
     fn say(&mut self, goal: &str) -> Result<String> {
-        let base = &self.config.base_url;
-        let server = match self.config.provider {
-            Provider::Anthropic => anthropic::server(base, self.key.clone())?,
-            Provider::OpenAiCompatible => openai::server(base, self.key.clone())?,
+        let route = |config: &Config, base: &str, key: Option<String>| Route {
+            test: Some((base.into(), key)),
+            ..Route::new(config).unwrap()
         };
-        let config = self.config.clone();
+        let base = self.base.as_ref().unwrap_or(&self.config.base_url);
+        let mut routes = vec![route(&self.config, base, self.key.clone())];
+        let backups = self.backups.iter();
+        routes.extend(backups.map(|(config, base)| route(config, base, Some("other".into()))));
+        let plan = Plan {
+            routes,
+            leave_pc: self.leave_pc,
+        };
         let mut session = Session::new(self.mode);
         let stop = AtomicBool::new(false);
         let mut on_event = |event| {
@@ -305,7 +323,7 @@ impl Talk {
             self.events.push(event);
         };
         let conversation = &mut self.conversation;
-        conversation.converse(config, server, goal, &mut session, &stop, &mut on_event)
+        conversation.converse(plan, goal, &mut session, &stop, &mut on_event)
     }
 }
 
@@ -585,7 +603,11 @@ fn history_stays_valid_however_a_run_ends() {
                 vec![(400, json!({ "error": "bad" }))],
                 false,
             ),
-            ("empty answer", vec![step(), reply(format, " ", &[])], false),
+            (
+                "empty answer",
+                vec![step(), reply(format, " ", &[]), reply(format, " ", &[])],
+                false,
+            ),
             ("same failure", vec![step(), step(), step()], false),
         ];
         endings.extend(refusal.map(|r| ("refusal", vec![step(), (200, r)], false)));
@@ -629,20 +651,24 @@ fn the_step_limit_counts_for_each_goal() {
 fn a_changed_ai_does_not_get_the_old_conversation() {
     for old in ALL {
         for new in ALL {
+            if (old, new) == (Format::Anthropic, Format::Anthropic) {
+                continue; // There is only one Anthropic.
+            }
             let first = "http://127.0.0.1:1/v1";
             let (base, requests) = new.serve(vec![reply(new, "Who are you?", &[])]);
             let mut talk = Talk::new(old.provider(), first, "demo-model");
-            talk.conversation.messages = vec![
+            talk.conversation.history.messages = vec![
                 json!({ "role": "user", "content": "private" }),
                 json!({ "role": "assistant", "content": "Hello." }),
             ];
             talk.conversation.ai = Some(Ai {
                 config: talk.config.clone(),
                 format: old,
-                server: first.into(),
+                place: talk.config.place().unwrap(),
                 model: "demo-model".into(),
                 mode: talk.mode,
             });
+            talk.conversation.chosen = Some(talk.config.clone());
             talk.config.provider = new.provider();
             talk.config.base_url = base;
             talk.key = (new == Format::Anthropic).then(|| "test-key".into());
@@ -795,6 +821,7 @@ fn at(base: &str, model: &str) -> Config {
         provider: Provider::OpenAiCompatible,
         model: model.into(),
         base_url: base.into(),
+        ..Config::default()
     }
 }
 
@@ -804,7 +831,8 @@ fn a_key_goes_only_to_the_server_it_was_saved_for() {
     let (other, stolen) = serve(vec![list(), reply(Format::OpenAi, "Hi.", &[])]);
     let moved = || (307, json!({ "location": format!("{other}/v1/models") }));
     let (home, kept) = serve(vec![list(), moved(), moved()]);
-    let _key = config::TestKey::save(&at(&home, ""), "secret-key");
+    let place = config::TestPlace::new(&at(&home, ""));
+    config::write_key(&place.0, 0, "secret-key").unwrap();
 
     // Its own server gets it, with or without a path.
     list_models(&at(&home, "")).unwrap();
@@ -813,10 +841,13 @@ fn a_key_goes_only_to_the_server_it_was_saved_for() {
     let mut conversation = Conversation::default();
     let mut say = |base: &str| {
         let config = at(base, "demo-model");
-        let server = connect(&config)?;
+        let plan = Plan::new(&Settings {
+            ai: config,
+            ..Settings::default()
+        })?;
         let mut session = Session::new(Mode::Teach);
         let stop = AtomicBool::new(false);
-        conversation.converse(config, server, "Hello", &mut session, &stop, &mut |_| {})
+        conversation.converse(plan, "Hello", &mut session, &stop, &mut |_| {})
     };
     say(&home).unwrap_err();
     let kept: Vec<_> = kept.try_iter().collect();
@@ -875,4 +906,380 @@ fn a_renamed_online_model_is_not_chosen_for_the_person() {
     let mut talk = Talk::new(Provider::OpenAiCompatible, &base, "");
     talk.say("Hello").unwrap();
     assert_eq!(requests.try_iter().nth(1).unwrap().1["model"], "demo");
+}
+
+/// An online service whose requests go to a test server instead.
+fn online(id: &str, model: &str) -> Config {
+    Config {
+        model: model.into(),
+        ..Config::at(by_id(id).unwrap())
+    }
+}
+
+fn no(status: u16, message: &str) -> (u16, Value) {
+    (status, json!({ "error": { "message": message } }))
+}
+
+fn said(talk: &Talk) -> String {
+    let said = talk.events.iter().filter_map(|event| match event {
+        Event::Said(text) => Some(text.as_str()),
+        _ => None,
+    });
+    said.collect::<Vec<_>>().join("\n")
+}
+
+/// Works with the keys that are saved for a test server.
+fn with_keys(base: &str, goal: &str) -> (Result<String>, String) {
+    let settings = Settings {
+        ai: at(base, "demo-model"),
+        ..Settings::default()
+    };
+    let (mut session, stop) = (Session::new(Mode::Teach), AtomicBool::new(false));
+    let mut said = String::new();
+    let mut on_event = |event| {
+        if let Event::Said(text) = event {
+            said += &(text + "\n");
+        }
+    };
+    let plan = Plan::new(&settings).unwrap();
+    let mut talk = Conversation::default();
+    let answer = talk.converse(plan, goal, &mut session, &stop, &mut on_event);
+    (answer, said)
+}
+
+#[test]
+fn the_next_key_goes_on_when_one_reaches_its_limit() {
+    let format = Format::OpenAi;
+    let (base, requests) = serve(vec![
+        reply(format, "Looking.", &["a"]),
+        no(
+            429,
+            "You exceeded your current quota for today: requests per day",
+        ),
+        reply(format, "Done.", &[]),
+        reply(format, "Again.", &[]),
+    ]);
+    let place = config::TestPlace::new(&at(&base, ""));
+    let first = keys::add(&place.0, "sk-first-key").unwrap();
+    keys::add(&place.0, "sk-second-key").unwrap();
+
+    let (answer, said) = with_keys(&base, "Hello");
+    assert_eq!(answer.unwrap(), "Done.");
+    assert!(said.contains("Key 1") && said.contains("Key 2"), "{said}");
+    assert!(!said.contains("sk-"), "{said}");
+    let saved = keys::list(&place.0).unwrap();
+    assert!(saved[0].info.rests(keys::now()), "{:?}", saved[0].info);
+    assert_ne!(saved[0].info.status, Status::Rejected);
+    assert_eq!(saved[1].info.status, Status::Working);
+
+    let sent: Vec<_> = requests.try_iter().collect();
+    assert!(sent[1].0.contains("sk-first-key") && sent[2].0.contains("sk-second-key"));
+    // The same service understands the same messages, so nothing is retold.
+    assert_eq!(sent[1].1["messages"], sent[2].1["messages"]);
+
+    // The next task leaves the first key alone until its limit is over.
+    with_keys(&base, "Hello").0.unwrap();
+    assert!(requests.recv().unwrap().0.contains("sk-second-key"));
+    keys::remove(&place.0, first).unwrap();
+    assert_eq!(keys::list(&place.0).unwrap().len(), 1);
+}
+
+#[test]
+fn a_rejected_key_is_left_out_and_the_person_hears_about_it() {
+    let format = Format::OpenAi;
+    let (base, _requests) = serve(vec![
+        no(401, "Incorrect API key provided: sk-first-key"),
+        reply(format, "One.", &[]),
+        reply(format, "Two.", &[]),
+    ]);
+    let place = config::TestPlace::new(&at(&base, ""));
+    keys::add(&place.0, "sk-first-key").unwrap();
+    keys::add(&place.0, "sk-second-key").unwrap();
+    let (answer, said) = with_keys(&base, "Hello");
+    assert_eq!(answer.unwrap(), "One.");
+    assert!(said.contains("did not accept Key 1"), "{said}");
+    let saved = keys::list(&place.0).unwrap();
+    assert_eq!(saved[0].info.status, Status::Rejected);
+    assert!(saved[0].info.on && !saved[0].info.reason.contains("sk-"));
+    let (_, said) = with_keys(&base, "Hello");
+    assert!(
+        said.contains("Key 1") && said.contains("left out"),
+        "{said}"
+    );
+}
+
+#[test]
+fn only_three_real_rejections_switch_a_key_off() {
+    let wrong = || no(401, "invalid api key");
+    let (base, _requests) = serve(vec![
+        wrong(),
+        no(503, "down"),
+        wrong(),
+        no(429, "slow"),
+        wrong(),
+    ]);
+    let config = at(&base, "demo-model");
+    let place = config::TestPlace::new(&config);
+    let id = keys::add(&place.0, "sk-first-key").unwrap();
+    let mut off = Vec::new();
+    for _ in 0..5 {
+        off.push(check_saved_key(&config, id).unwrap());
+    }
+    assert_eq!(off, [false, false, false, false, true]);
+    let info = keys::list(&place.0).unwrap().remove(0).info;
+    assert!(!info.on && info.switched_off_for_them);
+    let (answer, _) = with_keys(&base, "Hello");
+    let error = answer.unwrap_err().to_string();
+    assert!(error.contains("switched off"), "{error}");
+}
+
+#[test]
+fn a_key_is_judged_only_by_what_the_service_says_about_it() {
+    let list = || (200, json!({ "data": [{ "id": "demo" }] }));
+    let check = |replies| {
+        let (base, _requests) = serve(replies);
+        check_key(&at(&base, ""), "sk-secret-key")
+    };
+    // This server asks for a key, so an answer means that the key is right.
+    assert_eq!(check(vec![list(), no(401, "no key")]), Verdict::Accepted);
+    // This one answers everyone.
+    assert_eq!(check(vec![list(), list()]), Verdict::CannotCheck);
+    for status in [401, 403] {
+        let verdict = check(vec![no(status, "Invalid API key sk-secret-key")]);
+        let Verdict::Rejected(why) = &verdict else {
+            panic!("{verdict:?}")
+        };
+        assert!(!why.contains("secret"), "{why}");
+    }
+    for (status, words) in [
+        (500, "oops"),
+        (404, "not here"),
+        (403, "region not supported"),
+    ] {
+        let verdict = check(vec![no(status, words), no(status, words)]);
+        assert!(
+            matches!(verdict, Verdict::Unsure(_)),
+            "{status} {verdict:?}"
+        );
+    }
+    let verdict = check(vec![no(429, "slow down"), no(429, "slow down")]);
+    assert!(matches!(verdict, Verdict::Limited { .. }), "{verdict:?}");
+    // Nobody is there.
+    let verdict = check_key(&at("http://127.0.0.1:1", ""), "sk-secret-key");
+    assert!(matches!(verdict, Verdict::Unsure(_)), "{verdict:?}");
+}
+
+#[test]
+fn a_backup_goes_on_without_doing_a_step_twice() {
+    for (status, words) in [
+        (
+            429,
+            "You exceeded your current quota, please check your plan and billing details",
+        ),
+        (404, "The model `demo-model` does not exist"),
+        (503, "overloaded"),
+    ] {
+        let format = Format::OpenAi;
+        let failed = || no(status, words);
+        let (base, first) = serve(vec![
+            reply(format, "Looking.", &["a"]),
+            failed(),
+            failed(),
+            failed(),
+        ]);
+        let (other, second) = serve(vec![
+            reply(format, "Done.", &[]),
+            reply(format, "Still here.", &[]),
+        ]);
+        let mut talk = Talk::new(Provider::OpenAiCompatible, &base, "demo-model");
+        talk.config = online("groq", "demo-model");
+        talk.base = Some(base);
+        talk.key = Some("test-key".into());
+        talk.backups = vec![(online("mistral", "other-model"), other)];
+        assert_eq!(talk.say("Open my file").unwrap(), "Done.", "{words}");
+        let said = said(&talk);
+        assert!(
+            said.contains("Going on with Mistral, your backup AI"),
+            "{said}"
+        );
+
+        let quick = Duration::from_secs(5);
+        let sent = first.recv_timeout(quick).unwrap().1["messages"].to_string();
+        assert!(sent.contains("Open my file"));
+        let (head, body) = second.recv_timeout(quick).unwrap();
+        assert!(
+            head.contains("bearer other"),
+            "each service gets its own key"
+        );
+        assert_valid(&body);
+        assert_eq!(body["model"], "other-model");
+        assert_eq!(body["messages"].as_array().unwrap().len(), 2);
+        let told = body["messages"][1]["content"].as_str().unwrap();
+        assert!(told.starts_with("Open my file"), "{told}");
+        assert!(
+            told.contains("No such tool") || told.contains("Failed: "),
+            "{told}"
+        );
+        assert!(told.contains("Do not do them again"));
+        let steps = |e: &&Event| matches!(e, Event::Step(_));
+        assert_eq!(talk.events.iter().filter(steps).count(), 1);
+
+        // The conversation stays with the AI that knows it.
+        assert_eq!(talk.say("And now?").unwrap(), "Still here.");
+        let body = second.recv_timeout(quick).unwrap().1;
+        assert_valid(&body);
+        assert!(body["messages"].to_string().contains("Done."));
+    }
+}
+
+#[test]
+fn nobody_takes_over_without_being_asked_to() {
+    let failed = || no(429, "quota exceeded for this month, check billing");
+    let (base, _requests) = serve(vec![failed(), failed()]);
+    let mut talk = Talk::new(Provider::OpenAiCompatible, &base, "demo-model");
+    talk.say("Hello").unwrap_err();
+    assert!(!said(&talk).contains("Going on"));
+}
+
+#[test]
+fn text_from_an_ai_on_this_pc_goes_online_only_if_that_is_allowed() {
+    for allowed in [false, true] {
+        let format = Format::Ollama;
+        let (base, _requests) = format.serve(vec![
+            reply(format, "Looking.", &["a"]),
+            no(503, "overloaded"),
+            no(503, "overloaded"),
+        ]);
+        let (other, stolen) = serve(vec![reply(Format::OpenAi, "Done.", &[])]);
+        let mut talk = Talk::new(Provider::OpenAiCompatible, &base, "demo-model");
+        talk.backups = vec![(online("groq", "other-model"), other)];
+        talk.leave_pc = allowed;
+        let answer = talk.say("My private question");
+        assert_eq!(answer.is_ok(), allowed);
+        assert_eq!(stolen.try_iter().count(), usize::from(allowed));
+        if let Err(error) = answer {
+            let error = error.to_string();
+            assert!(error.contains("have not allowed"), "{error}");
+        }
+    }
+}
+
+#[test]
+fn an_ai_on_this_pc_that_never_answered_still_keeps_the_question_here() {
+    let (other, stolen) = serve(vec![reply(Format::OpenAi, "Done.", &[])]);
+    let mut talk = Talk::new(Provider::OpenAiCompatible, "http://127.0.0.1:1", "demo");
+    talk.backups = vec![(online("groq", "other-model"), other)];
+    talk.say("My private question").unwrap_err();
+    assert_eq!(stolen.try_iter().count(), 0);
+}
+
+#[test]
+fn a_program_that_passes_text_on_is_no_safe_backup() {
+    let format = Format::Ollama;
+    let (base, _requests) = format.serve(vec![no(503, "overloaded"), no(503, "overloaded")]);
+    let (other, stolen) = serve(vec![reply(Format::OpenAi, "Done.", &[])]);
+    let mut talk = Talk::new(Provider::OpenAiCompatible, &base, "demo-model");
+    talk.backups = vec![(online("freellmapi", "auto"), other.clone())];
+    talk.say("My private question").unwrap_err();
+    // Nor is a server on this PC that does not say where its models run.
+    talk.backups = vec![(at(&other, "other-model"), other)];
+    talk.say("My private question").unwrap_err();
+    let asked: Vec<_> = stolen.try_iter().collect();
+    let leaked = |(_, body): &(String, Value)| body.to_string().contains("private");
+    assert!(!asked.iter().any(leaked), "{asked:?}");
+}
+
+#[test]
+fn a_new_choice_in_the_settings_does_not_take_private_text_online() {
+    let format = Format::Ollama;
+    let (base, _requests) = format.serve(vec![reply(format, "Hello.", &[])]);
+    let (other, seen) = serve(vec![reply(Format::OpenAi, "Hi.", &[])]);
+    let mut talk = Talk::new(Provider::OpenAiCompatible, &base, "demo-model");
+    talk.say("My private question").unwrap();
+    talk.config = online("groq", "other-model");
+    talk.base = Some(other);
+    talk.key = Some("test-key".into());
+    talk.say("And now?").unwrap();
+    for (_, body) in seen.try_iter() {
+        assert!(!body.to_string().contains("private"), "{body}");
+    }
+}
+
+#[test]
+fn stop_also_ends_the_wait_before_another_try() {
+    let (base, requests) = serve(vec![no(503, "overloaded"), reply(Format::OpenAi, "x", &[])]);
+    let mut talk = Talk::new(Provider::OpenAiCompatible, &base, "demo-model");
+    let stop = AtomicBool::new(true);
+    let route = Route::new(&talk.config).unwrap();
+    let plan = Plan {
+        routes: vec![route],
+        leave_pc: false,
+    };
+    let mut session = Session::new(Mode::Teach);
+    let talk = &mut talk.conversation;
+    let answer = talk.converse(plan, "Hello", &mut session, &stop, &mut |_| {});
+    assert_eq!(answer.unwrap(), STOPPED);
+    assert_eq!(requests.try_iter().count(), 0);
+}
+
+#[test]
+fn the_test_button_asks_once_and_says_what_is_wrong() {
+    let try_it = |replies| {
+        let (base, requests) = serve(replies);
+        let mut route = Route::new(&online("groq", "demo-model")).unwrap();
+        route.test = Some((base, Some("test-key".into())));
+        let plan = Plan {
+            routes: vec![route],
+            leave_pc: false,
+        };
+        (check::test_with(plan), requests.try_iter().count())
+    };
+    let (answer, _) = try_it(vec![reply(Format::OpenAi, "OK", &[])]);
+    let answer = answer.unwrap();
+    assert!(answer.contains("Groq") && answer.contains("demo-model"));
+    let (answer, asked) = try_it(vec![no(401, "bad key test-key")]);
+    let error = answer.unwrap_err().to_string();
+    assert!(
+        error.contains("Groq") && !error.contains("test-key"),
+        "{error}"
+    );
+    assert_eq!(asked, 1, "a rejected key is not tried again");
+}
+
+/// Some services refuse a request if a tool is described with these words.
+#[test]
+fn tools_are_described_in_a_way_that_every_service_accepts() {
+    fn look(value: &Value, found: &mut Vec<String>) {
+        const RISKY: [&str; 10] = [
+            "$schema",
+            "$ref",
+            "$defs",
+            "anyOf",
+            "oneOf",
+            "allOf",
+            "const",
+            "pattern",
+            "format",
+            "additionalProperties",
+        ];
+        for (name, inner) in value.as_object().into_iter().flatten() {
+            // Under "properties", the names are those of arguments.
+            if name == "properties" {
+                let each = inner.as_object().into_iter().flatten();
+                each.for_each(|(_, argument)| look(argument, found));
+            } else {
+                if RISKY.contains(&name.as_str()) {
+                    found.push(name.clone());
+                }
+                look(inner, found);
+            }
+        }
+    }
+    for mode in [Mode::Teach, Mode::Help, Mode::Do] {
+        for tool in mcp::tools(mode).as_array().unwrap() {
+            let mut found = Vec::new();
+            look(&tool["inputSchema"], &mut found);
+            assert!(found.is_empty(), "{} uses {found:?}", tool["name"]);
+        }
+    }
 }

@@ -6,8 +6,9 @@ use std::sync::atomic::AtomicBool;
 use anyhow::Result;
 use serde_json::{Value, json};
 
-use super::http::{Failure, Server};
-use super::{Call, End, Model, Reply, ToolResult, history, openai};
+use super::http::Server;
+use super::trouble::{Failure, Kind};
+use super::{Call, End, History, Reply, ToolResult, Wire, history, openai, rescue};
 
 /// Tokens the model can remember. Ollama's own default is often 4096, which the
 /// rules, the tools and one window nearly fill. Much more than this takes memory
@@ -31,9 +32,14 @@ pub fn find(server: &Server, stop: &AtomicBool) -> Result<Option<Found>> {
     let Some(server) = server.without_path("/v1") else {
         return Ok(None);
     };
-    match server.try_get("/api/ps", stop)? {
+    let answered = |error: &anyhow::Error| {
+        let failure = error.downcast_ref::<Failure>();
+        failure.is_some_and(|f| f.status.is_some())
+    };
+    match server.get("/api/ps", stop) {
         Ok(running) if running.get("models").is_some() => Ok(Some(Found { server, running })),
-        Err(failure) if failure.status.is_none() => Err(failure.error),
+        // Nobody is there, or stop was pressed.
+        Err(error) if !answered(&error) => Err(error),
         _ => Ok(None),
     }
 }
@@ -70,10 +76,11 @@ pub fn has_online_name(model: &str) -> bool {
 }
 
 /// A copy of an online model can have any name, but Ollama says where it runs.
+/// FreeLLMAPI can pretend to be Ollama, and everything it offers runs online.
 pub fn runs_online(details: &Value) -> bool {
-    details["remote_host"]
-        .as_str()
-        .is_some_and(|host| !host.is_empty())
+    let host = details["remote_host"].as_str().unwrap_or_default();
+    let about = &details["details"];
+    !host.is_empty() || about["format"] == "freellmapi" || about["parameter_size"] == "remote"
 }
 
 /// Older versions do not say, and then it is worth trying.
@@ -82,98 +89,107 @@ pub fn can_use_tools(details: &Value) -> bool {
     list.is_none_or(|list| list.iter().any(|c| c == "tools"))
 }
 
-pub struct Ollama<'a> {
+pub struct Ollama {
     server: Server,
     /// Everything except the conversation and the context size.
     request: Value,
     system: Value,
-    messages: &'a mut Vec<Value>,
-    /// Kept for the whole conversation, because a change reloads the model.
-    context: &'a mut u64,
+    /// The names of the tools.
+    known: Vec<String>,
     /// The model answered, so it can be loaded with this size.
     loaded: bool,
 }
 
-impl<'a> Ollama<'a> {
-    pub fn new(
-        server: Server,
-        model: &str,
-        system: &str,
-        tools: &Value,
-        messages: &'a mut Vec<Value>,
-        context: &'a mut u64,
-    ) -> Self {
+impl Ollama {
+    pub fn new(server: Server, model: &str, system: &str, tools: &Value) -> Self {
         Self {
             server,
             request: json!({ "model": model, "tools": openai::tools(tools), "stream": false }),
             system: json!({ "role": "system", "content": system }),
-            messages,
-            context,
+            known: openai::names(tools),
             loaded: false,
         }
     }
 
-    fn body(&mut self) -> Value {
+    fn post(&self, history: &mut History, stop: &AtomicBool) -> Result<Value> {
+        // Kept for the whole conversation, because a change reloads the model.
+        let context = *history.context.get_or_insert(CONTEXT);
         // A token is about 3 bytes, in English and in other scripts. Half the
         // space goes to results; the rest is for everything else and thinking.
-        history::trim(self.messages, *self.context as usize * 3 / 2);
+        history::trim(&mut history.messages, context as usize * 3 / 2);
         let mut body = self.request.clone();
-        body["messages"] = history::with_system(&self.system, self.messages);
-        body["options"] = json!({ "num_ctx": *self.context });
-        body
+        body["messages"] = history::with_system(&self.system, &history.messages);
+        body["options"] = json!({ "num_ctx": context });
+        self.server.post("/api/chat", &body, stop)
     }
 
     /// Returns the answer, and advice if the model had to be given less space.
-    fn chat(&mut self, stop: &AtomicBool) -> Result<(Value, Option<String>)> {
-        let body = self.body();
-        if self.loaded {
-            return Ok((self.server.post("/api/chat", &body, stop)?, None));
-        }
-        let failure = match self.server.try_post("/api/chat", &body, stop)? {
-            Ok(answer) => return Ok((answer, None)),
-            Err(failure) => failure,
+    fn chat(
+        &self,
+        history: &mut History,
+        stop: &AtomicBool,
+    ) -> Result<(Value, Option<&'static str>)> {
+        let error = match self.post(history, stop) {
+            Err(error) if !self.loaded && cannot_load(&error) => error,
+            answer => return Ok((answer?, None)),
         };
-        if cannot_load(&failure) && *self.context > SMALL_CONTEXT {
-            *self.context = SMALL_CONTEXT;
-            let body = self.body();
-            let answer = self.server.try_post("/api/chat", &body, stop)?;
-            let hint = "This PC does not have enough free memory to run this AI model fully, so \
-                        it may forget earlier steps in a long task. Closing other apps or \
-                        choosing a smaller model can help.";
-            return Ok((answer.map_err(|f| f.error)?, Some(hint.into())));
+        if history.context <= Some(SMALL_CONTEXT) {
+            return Err(no_memory(error));
         }
-        match failure.retry {
-            Some(_) => Ok((self.server.post("/api/chat", &body, stop)?, None)),
-            None => Err(failure.error),
+        history.context = Some(SMALL_CONTEXT);
+        let hint = "This PC does not have enough free memory to run this AI model fully, so it \
+                    may forget earlier steps in a long task. Closing other apps or choosing a \
+                    smaller model can help.";
+        match self.post(history, stop) {
+            Err(error) if cannot_load(&error) => Err(no_memory(error)),
+            answer => Ok((answer?, Some(hint))),
         }
     }
 }
 
-/// Ollama has no error code for this, only different sentences.
-fn cannot_load(failure: &Failure) -> bool {
-    let text = failure.error.to_string().to_lowercase();
-    let signs = ["memory", "alloc", "load", "terminated"];
-    failure.status == Some(500) && signs.iter().any(|sign| text.contains(sign))
+/// Asking again would not help here, but another AI can.
+fn no_memory(error: anyhow::Error) -> anyhow::Error {
+    let message = format!(
+        "this PC does not have enough free memory for this AI model; close other apps, or \
+         choose a smaller model in the settings ({error})"
+    );
+    Failure::new(Kind::NoMemory, message).into()
 }
 
-impl Model for Ollama<'_> {
-    fn add(&mut self, results: &[ToolResult]) {
-        self.messages.extend(results.iter().map(|r| {
+/// Ollama has no error code for this, only different sentences.
+fn cannot_load(error: &anyhow::Error) -> bool {
+    let text = error.to_string().to_lowercase();
+    let signs = ["memory", "alloc", "load", "terminated"];
+    let failure = error.downcast_ref::<Failure>();
+    failure.is_some_and(|f| f.status == Some(500)) && signs.iter().any(|sign| text.contains(sign))
+}
+
+impl Wire for Ollama {
+    fn add(&self, history: &mut History, results: &[ToolResult]) {
+        history.messages.extend(results.iter().map(|r| {
             let mut message = history::tool_message(r);
             message["tool_name"] = r.name.clone().into();
             message
         }));
     }
 
-    fn ask(&mut self, stop: &AtomicBool) -> Result<Reply> {
-        let (mut answer, hint) = self.chat(stop)?;
+    fn ask(&mut self, history: &mut History, stop: &AtomicBool) -> Result<Reply> {
+        let (mut answer, hint) = self.chat(history, stop)?;
         self.loaded = true;
         let mut message = answer["message"].take();
+        let mut text = rescue::without_thinking(history::text(&message)).to_owned();
+        if message["tool_calls"].as_array().is_none_or(Vec::is_empty) {
+            let written = openai::written_calls(&mut text, &self.known, &history.messages);
+            if !written.is_empty() {
+                message["content"] = text.clone().into();
+                message["tool_calls"] = written.into();
+            }
+        }
         let mut calls = Vec::new();
         for call in message["tool_calls"].as_array_mut().into_iter().flatten() {
             // Not every version sends an id.
             if call["id"].as_str().is_none_or(str::is_empty) {
-                call["id"] = format!("call_{}_{}", self.messages.len(), calls.len()).into();
+                call["id"] = format!("call_{}_{}", history.messages.len(), calls.len()).into();
             }
             let function = &call["function"];
             calls.push(Call {
@@ -183,16 +199,16 @@ impl Model for Ollama<'_> {
             });
         }
         let reply = Reply {
-            text: message["content"].as_str().unwrap_or_default().into(),
+            text,
             calls,
             end: match answer["done_reason"].as_str() {
                 Some("length") => End::CutOff,
                 _ => End::Finished,
             },
-            hint,
+            hint: hint.map(str::to_owned),
         };
         if reply.is_usable() {
-            self.messages.push(message);
+            history.messages.push(message);
         }
         Ok(reply)
     }

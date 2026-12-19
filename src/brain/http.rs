@@ -5,17 +5,19 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 use std::{fmt, io, thread};
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, bail};
 use serde_json::Value;
 use ureq::http::Uri;
 use ureq::tls::TlsConfig;
 
-use super::shorten;
+use super::trouble::{self, Bad, Failure, Kind};
 
 /// Long, because a local model may first have to load from disk.
 const ANSWER_TIME: Duration = Duration::from_secs(300);
 const CONNECT_TIME: Duration = Duration::from_secs(10);
-const LONGEST_WAIT: u64 = 30;
+/// A service that asks for more time than this is not asked again by itself.
+const LONGEST_WAIT: Duration = Duration::from_secs(30);
+const USUAL_WAIT: Duration = Duration::from_secs(2);
 /// How quickly the stop button is noticed.
 const TICK: Duration = Duration::from_millis(50);
 
@@ -33,6 +35,8 @@ impl std::error::Error for Stopped {}
 
 #[derive(Clone)]
 pub struct Server {
+    /// What the person calls it.
+    name: String,
     base: String,
     headers: Vec<(&'static str, String)>,
     key: Option<String>,
@@ -42,16 +46,8 @@ pub struct Server {
 
 struct Answer {
     status: u16,
-    retry_after: Option<u64>,
+    retry_after: Option<String>,
     body: String,
-}
-
-/// Why an attempt failed, and how long to wait if trying again may help.
-pub struct Failure {
-    pub error: anyhow::Error,
-    pub retry: Option<Duration>,
-    /// Nothing if the server could not be asked at all.
-    pub status: Option<u16>,
 }
 
 impl Server {
@@ -96,6 +92,7 @@ impl Server {
             agent = agent.proxy(None);
         }
         Ok(Self {
+            name: "the AI service".into(),
             base,
             headers: key.iter().map(|key| key_header(key)).collect(),
             key,
@@ -109,8 +106,9 @@ impl Server {
         self
     }
 
-    pub fn base(&self) -> &str {
-        &self.base
+    pub fn named(mut self, name: &str) -> Self {
+        self.name = name.into();
+        self
     }
 
     pub fn is_local(&self) -> bool {
@@ -130,55 +128,19 @@ impl Server {
         })
     }
 
-    /// Asks once. The outer error means stop was pressed.
-    pub fn try_get(&self, path: &str, stop: &AtomicBool) -> Result<Result<Value, Failure>> {
+    /// Asks once. The error is `Stopped` or a `Failure`.
+    pub fn get(&self, path: &str, stop: &AtomicBool) -> Result<Value> {
         self.attempt(path, None, stop)
     }
 
-    /// Asks once. The outer error means stop was pressed.
-    pub fn try_post(
-        &self,
-        path: &str,
-        body: &Value,
-        stop: &AtomicBool,
-    ) -> Result<Result<Value, Failure>> {
+    /// Asks once. The error is `Stopped` or a `Failure`.
+    pub fn post(&self, path: &str, body: &Value, stop: &AtomicBool) -> Result<Value> {
         self.attempt(path, Some(body.to_string()), stop)
     }
 
-    pub fn get(&self, path: &str, stop: &AtomicBool) -> Result<Value> {
-        self.send(path, None, stop)
-    }
-
-    pub fn post(&self, path: &str, body: &Value, stop: &AtomicBool) -> Result<Value> {
-        self.send(path, Some(body.to_string()), stop)
-    }
-
-    /// Tries once more if the problem looks temporary.
-    fn send(&self, path: &str, body: Option<String>, stop: &AtomicBool) -> Result<Value> {
-        let failure = match self.attempt(path, body.clone(), stop)? {
-            Ok(value) => return Ok(value),
-            Err(failure) => failure,
-        };
-        let Some(wait) = failure.retry else {
-            return Err(failure.error);
-        };
-        let started = Instant::now();
-        while started.elapsed() < wait {
-            if stop.load(Ordering::Relaxed) {
-                bail!(Stopped);
-            }
-            thread::sleep(TICK);
-        }
-        self.attempt(path, body, stop)?.map_err(|f| f.error)
-    }
-
-    /// The outer error means stop was pressed; the inner one is a failure.
-    fn attempt(
-        &self,
-        path: &str,
-        body: Option<String>,
-        stop: &AtomicBool,
-    ) -> Result<Result<Value, Failure>> {
+    fn attempt(&self, path: &str, body: Option<String>, stop: &AtomicBool) -> Result<Value> {
+        #[cfg(test)]
+        assert!(self.local, "a test must never ask a real service");
         let (agent, headers) = (self.agent.clone(), self.headers.clone());
         let url = format!("{}{path}", self.base);
         let (sender, receiver) = mpsc::channel();
@@ -190,8 +152,8 @@ impl Server {
                 bail!(Stopped);
             }
             match receiver.recv_timeout(TICK) {
-                Ok(Ok(answer)) => return Ok(self.read(answer)),
-                Ok(Err(error)) => return Ok(Err(self.explain(error))),
+                Ok(Ok(answer)) => return Ok(self.read(answer)?),
+                Ok(Err(error)) => bail!(self.explain(error)),
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => bail!("the request to the AI model failed"),
             }
@@ -199,70 +161,36 @@ impl Server {
     }
 
     fn read(&self, answer: Answer) -> Result<Value, Failure> {
-        let body = serde_json::from_str::<Value>(&answer.body);
-        if answer.status == 200 {
-            return body.map_err(|_| Failure {
-                error: anyhow!(
-                    "the server at {} did not answer like an AI model; check the address",
-                    self.base
-                ),
-                retry: None,
-                status: Some(200),
-            });
+        let bad = Bad {
+            who: &self.name,
+            base: &self.base,
+            key: self.key.as_deref(),
+            status: answer.status,
+            retry_after: answer.retry_after.as_deref(),
+            body: &answer.body,
+        };
+        if answer.status != 200 {
+            return Err(trouble::explain(&bad));
         }
-        let body = body.unwrap_or_default();
-        let error = &body["error"];
-        let detail = error["message"].as_str().or(error.as_str()).unwrap_or("");
-        // Some servers repeat the key when they reject it.
-        let detail = match &self.key {
-            Some(key) => detail.replace(key.as_str(), "[key]"),
-            None => detail.into(),
+        let failure = |kind, message: String| {
+            Err(Failure {
+                status: Some(200),
+                ..Failure::new(kind, message)
+            })
         };
-        let no_credit = answer.status == 402 || error["code"] == "insufficient_quota";
-        // Servers report this with different statuses, but always name it.
-        let too_long = answer.status == 413
-            || (answer.status != 401 && detail.to_lowercase().contains("context"));
-        let problem = match answer.status {
-            _ if no_credit => {
-                "your AI account has no credit left; add some, or use a free local model".into()
-            }
-            400 if detail.contains("support tool") => {
-                "this AI model cannot use tools, which AnyGuide needs; choose another one in the \
-                 settings"
-                    .into()
-            }
-            _ if too_long => {
-                "there is too much text for this AI model; start a new task, or raise the \
-                 context length if the model runs on your PC"
-                    .into()
-            }
-            401 if self.key.is_none() => {
-                "this AI service needs an API key; add it in the settings".into()
-            }
-            401 => "the AI service did not accept your API key; enter it again".into(),
-            403 => "your API key is not allowed to do this".into(),
-            404 => "the AI server does not know this model or address; check the settings".into(),
-            429 => "the AI service is getting too many requests, or your limit is reached; try \
-                    again later"
-                .into(),
-            500.. => "the AI service has a problem right now; try again later".into(),
-            status => format!("the AI service refused the request (HTTP {status})"),
-        };
-        // For a rejected key the reply adds nothing, and may show part of it.
-        let error = match detail.trim() {
-            detail if !detail.is_empty() && answer.status != 401 => {
-                anyhow!("{problem} ({})", shorten(detail, 300))
-            }
-            _ => anyhow!(problem),
-        };
-        let temporary =
-            !no_credit && !too_long && matches!(answer.status, 408 | 429 | 500 | 502..=504 | 529);
-        let wait = Duration::from_secs(answer.retry_after.unwrap_or(2).min(LONGEST_WAIT));
-        Err(Failure {
-            error,
-            retry: temporary.then_some(wait),
-            status: Some(answer.status),
-        })
+        match serde_json::from_str::<Value>(&answer.body) {
+            Ok(body) if only_an_error(&body) => Err(trouble::explain(&bad)),
+            Ok(body) => Ok(body),
+            Err(_) if answer.body.trim_start().starts_with(['{', '[']) => failure(
+                Kind::Dropped,
+                format!("the answer from {} broke off; try again", self.name),
+            ),
+            Err(_) if answer.body.trim().is_empty() => failure(
+                Kind::Dropped,
+                format!("{} sent an empty answer; try again", self.name),
+            ),
+            Err(_) => failure(Kind::NotAnAi, trouble::not_an_ai(&self.base)),
+        }
     }
 
     fn explain(&self, error: ureq::Error) -> Failure {
@@ -273,29 +201,67 @@ impl Server {
             Error::Io(e) => e.kind() == io::ErrorKind::ConnectionRefused,
             _ => false,
         };
-        let message = if unreachable && self.local {
-            format!(
+        if unreachable && self.local {
+            let message = format!(
                 "no AI model is running at {}. Start Ollama or LM Studio and try again, or \
                  choose another AI in the settings. Ollama is free: https://ollama.com",
                 self.base
-            )
+            );
+            Failure::new(Kind::Unreachable, message)
         } else if unreachable {
-            format!(
+            let message = format!(
                 "could not reach {}; check your internet connection",
                 self.base
-            )
+            );
+            Failure::new(Kind::Unreachable, message)
         } else if matches!(error, Error::Timeout(_)) {
-            "the AI model took too long to answer; try again, or use a smaller model".into()
+            let message = "the AI model took too long to answer; try again, or use a smaller model";
+            Failure::new(Kind::TooSlow, message)
         } else {
-            format!("the connection to the AI model failed ({error})")
-        };
-        let dropped = matches!(error, Error::Io(_)) && !unreachable;
-        Failure {
-            error: anyhow!(message),
-            retry: dropped.then_some(Duration::from_secs(1)),
-            status: None,
+            let error = trouble::redact(&error.to_string());
+            let message = format!("the connection to the AI model failed; try again ({error})");
+            Failure::new(Kind::Dropped, message)
         }
     }
+}
+
+/// How long to wait before the same question may be asked once more, if that
+/// makes sense at all.
+pub fn pause(failure: &Failure) -> Option<Duration> {
+    let wait = failure.wait.unwrap_or(USUAL_WAIT);
+    (failure.kind.may_pass() && wait <= LONGEST_WAIT).then_some(wait)
+}
+
+/// Waits, unless stop is pressed.
+pub fn sleep(wait: Duration, stop: &AtomicBool) -> Result<()> {
+    let started = Instant::now();
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            bail!(Stopped);
+        }
+        let Some(left) = wait.checked_sub(started.elapsed()) else {
+            return Ok(());
+        };
+        thread::sleep(left.min(TICK));
+    }
+}
+
+/// Asks once more if the problem may pass by itself.
+pub fn twice<T>(stop: &AtomicBool, mut ask: impl FnMut() -> Result<T>) -> Result<T> {
+    let error = match ask() {
+        Ok(answer) => return Ok(answer),
+        Err(error) => error,
+    };
+    match error.downcast_ref().and_then(pause) {
+        Some(wait) => sleep(wait, stop).and_then(|()| ask()),
+        None => Err(error),
+    }
+}
+
+/// Some services report errors inside an answer that says it is fine.
+fn only_an_error(body: &Value) -> bool {
+    let answer = ["choices", "content", "message", "data", "models"];
+    body.get("error").is_some_and(|e| !e.is_null()) && answer.iter().all(|key| body[*key].is_null())
 }
 
 fn exchange(
@@ -323,7 +289,7 @@ fn exchange(
     let retry_after = answer.headers().get("retry-after");
     Ok(Answer {
         status: answer.status().as_u16(),
-        retry_after: retry_after.and_then(|v| v.to_str().ok()?.parse().ok()),
+        retry_after: retry_after.and_then(|v| Some(v.to_str().ok()?.to_owned())),
         body: answer.body_mut().read_to_string()?,
     })
 }
@@ -406,11 +372,33 @@ mod tests {
             (301, "", "HTTP 301"),
         ] {
             let failure = failure(status, body);
-            let message = failure.error.to_string();
+            let message = failure.to_string();
             assert!(message.contains(expected), "{message}");
             assert!(!message.contains("sec***") && !message.contains("secret"));
-            assert!(failure.retry.is_none(), "{status} should not be retried");
+            assert!(pause(&failure).is_none(), "{status} should not be retried");
         }
-        assert!(failure(529, "").retry.is_some());
+        assert!(pause(&failure(529, "")).is_some());
+        assert!(pause(&failure(200, "{\"choices\": [")).is_some());
+        assert!(pause(&failure(200, "")).is_some());
+        assert!(pause(&failure(200, r#"{"error":"overloaded"}"#)).is_some());
+    }
+
+    #[test]
+    fn a_long_wait_is_left_to_the_person() {
+        let mut failure = failure(429, "");
+        assert_eq!(pause(&failure), Some(USUAL_WAIT));
+        failure.wait = Some(Duration::from_secs(31));
+        assert_eq!(pause(&failure), None);
+    }
+
+    #[test]
+    fn an_answer_with_a_note_about_an_error_is_still_an_answer() {
+        let server = server("https://example.com", None).unwrap();
+        let answer = Answer {
+            status: 200,
+            retry_after: None,
+            body: r#"{"choices":[{}],"error":null}"#.into(),
+        };
+        assert!(server.read(answer).is_ok());
     }
 }
