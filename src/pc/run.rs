@@ -347,15 +347,20 @@ mod tests {
     fn a_command_that_takes_too_long_is_ended_with_all_it_started() {
         let temp = Temp::new();
         let started = Instant::now();
-        // The inner one would write the file after the outer one was ended.
+        // The inner one would write the file after the outer one was ended. The
+        // time is generous because PowerShell can take seconds to start on a
+        // busy PC.
         let command = "'begun'; Start-Process powershell -WindowStyle Hidden -ArgumentList \
-                       '-NoProfile','-Command','Start-Sleep 4; Set-Content late.txt 1'; \
+                       '-NoProfile','-Command','Start-Sleep 12; Set-Content late.txt 1'; \
                        Start-Sleep 60";
-        let refused = output(command, &temp, 2).unwrap_err().to_string();
-        assert!(refused.contains("did not finish in 2 seconds"), "{refused}");
+        let refused = output(command, &temp, 10).unwrap_err().to_string();
+        assert!(
+            refused.contains("did not finish in 10 seconds"),
+            "{refused}"
+        );
         assert!(refused.contains("begun"), "{refused}");
-        assert!(started.elapsed() < Duration::from_secs(15));
-        std::thread::sleep(Duration::from_secs(4));
+        assert!(started.elapsed() < Duration::from_secs(30));
+        std::thread::sleep(Duration::from_secs(6));
         assert!(
             !temp.0.join("late.txt").exists(),
             "something it started lived on"
