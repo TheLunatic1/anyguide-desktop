@@ -569,10 +569,10 @@ mod tests {
             config::write_key(&place, id, "").unwrap();
         }
         // A key from an older version, which nothing is known about.
-        config::write_key(&place, 0, "first-key-0001").unwrap();
-        let second = add(&place, "second-key-0002").unwrap();
-        let third = add(&place, "third-key-0003").unwrap();
-        let twice = add(&place, "second-key-0002");
+        config::write_key(&place, 0, "first-key-qzxa").unwrap();
+        let second = add(&place, "second-key-qzxb").unwrap();
+        let third = add(&place, "third-key-qzxc").unwrap();
+        let twice = add(&place, "second-key-qzxb");
         update(&place, third, |info| info.label = "Work".into()).unwrap();
         shift(&place, third, -1).unwrap();
         shift(&place, third, -1).unwrap();
@@ -588,12 +588,13 @@ mod tests {
 
         assert!(twice.unwrap_err().to_string().contains("already"));
         let shown: Vec<_> = saved.iter().map(|k| k.ending.as_str()).collect();
-        assert_eq!(shown, ["0003", "0001", "0002"]);
+        assert_eq!(shown, ["qzxc", "qzxa", "qzxb"]);
         assert_eq!(saved[0].name(0), "Work");
         assert_eq!(saved[1].name(1), "Key 2");
         assert_eq!(ready.unwrap(), [third, 0]);
         assert_eq!(all.unwrap(), [third, 0, second]);
-        for part in ["first-key", "0001", "0002", "0003"] {
+        // Letters, as digits can be in the file by chance: in times and process ids.
+        for part in ["first-key", "qzxa", "qzxb", "qzxc"] {
             assert!(!file.contains(part), "{part} is in the file");
         }
         assert_eq!(left, [third, second]);
