@@ -1,9 +1,11 @@
-import { type CSSProperties, useEffect, useRef, useState } from "react";
+import { type CSSProperties, type MouseEvent, useRef, useState } from "react";
 import { actTools, agentApps, features, lookTools, questions, rules, sections, services } from "./content";
 import { type GitHub, REPO, useGitHub, VERSION } from "./github";
 import { useCurrent, useProgress } from "./hooks";
 import { Board } from "./parts/Board";
+import { Copy } from "./parts/Copy";
 import { Demo } from "./parts/Demo";
+import { Download } from "./parts/Download";
 import { Guide } from "./parts/Guide";
 import { Hub } from "./parts/Hub";
 import { Logo } from "./parts/Logo";
@@ -12,7 +14,13 @@ import { Wordmark } from "./parts/Wordmark";
 
 const AUTHOR = "https://github.com/TheLunatic1";
 
-function Bar({ sight, setSight }: { sight: boolean; setSight: (on: boolean) => void }) {
+interface BarProps {
+  sight: boolean;
+  setSight: (on: boolean) => void;
+  download: (e: MouseEvent) => void;
+}
+
+function Bar({ sight, setSight, download }: BarProps) {
   const [open, setOpen] = useState(false);
   return (
     <header className="bar">
@@ -26,7 +34,14 @@ function Bar({ sight, setSight }: { sight: boolean; setSight: (on: boolean) => v
             {s.name}
           </a>
         ))}
-        <a href="#download" className="only-phone" onClick={() => setOpen(false)}>
+        <a
+          href="#download"
+          className="only-phone"
+          onClick={(e) => {
+            setOpen(false);
+            download(e);
+          }}
+        >
           Download
         </a>
       </nav>
@@ -34,7 +49,7 @@ function Bar({ sight, setSight }: { sight: boolean; setSight: (on: boolean) => v
         <span>What AnyGuide sees</span>
         <i aria-hidden="true" />
       </button>
-      <a href="#download" className="bar-get">
+      <a href="#download" className="bar-get" onClick={download}>
         Download
       </a>
       <button type="button" className="burger" aria-expanded={open} aria-controls="nav" onClick={() => setOpen(!open)}>
@@ -63,7 +78,7 @@ function Lit({ text }: { text: string }) {
 const modes = [
   {
     name: "Show me how",
-    text: "A glowing ring shows you where to click. You do every click yourself, so you learn the way and nothing happens behind your back.",
+    text: "A glowing ring shows you where to click. You do every click yourself, so you learn where things are.",
     facts: ["You click", "Never clicks or types"],
   },
   {
@@ -73,7 +88,7 @@ const modes = [
   },
   {
     name: "Do it for me",
-    text: "Say it once and lean back. AnyGuide opens menus, scrolls and fills empty fields alone, and stops to ask before anything it does not know to be harmless.",
+    text: "AnyGuide opens menus, scrolls and fills empty fields alone, and stops to ask before anything it does not know to be harmless.",
     facts: ["AnyGuide clicks", "Asks before anything risky"],
   },
 ];
@@ -121,32 +136,6 @@ const SETUP = `{
   }
 }`;
 
-const BUILD = `git clone ${REPO}.git
-cd anyguide-desktop
-cargo build --release --locked`;
-
-function Copy({ text, label, guide }: { text: string; label: string; guide?: string }) {
-  const [said, setSaid] = useState("");
-  useEffect(() => {
-    if (!said) return;
-    const wait = setTimeout(() => setSaid(""), 2500);
-    return () => clearTimeout(wait);
-  }, [said]);
-  const copy = async () => {
-    try {
-      await navigator.clipboard.writeText(text);
-      setSaid("Copied");
-    } catch {
-      setSaid("Select the text to copy it");
-    }
-  };
-  return (
-    <button type="button" className="copy" data-guide={guide} onClick={copy}>
-      <span aria-live="polite">{said || label}</span>
-    </button>
-  );
-}
-
 function Agents() {
   const [act, setAct] = useState(false);
   const all = [...lookTools, ...actTools];
@@ -154,7 +143,7 @@ function Agents() {
   return (
     <section id="agents" className="amber">
       <div className="split">
-        <h2>Your own AI agent can point, too</h2>
+        <h2>Use it from your AI agent</h2>
         <p>
           AnyGuide is also an MCP server, the common way to give tools to AI agents. Open Settings, then Connect AI
           apps, and press Connect. You decide how far it goes, and the agent cannot change that through AnyGuide.
@@ -235,7 +224,7 @@ function Source({ git }: { git: GitHub }) {
   return (
     <section id="source">
       <div className="split">
-        <h2>Nothing hidden: read every line</h2>
+        <h2>The source code</h2>
         <p>AnyGuide is open source under Apache 2.0. Look at how it works, report a problem, or help build it.</p>
       </div>
       <div className="mosaic">
@@ -280,92 +269,21 @@ function Source({ git }: { git: GitHub }) {
   );
 }
 
-function Download({ git }: { git: GitHub }) {
-  const [release, ...older] = git.releases;
-  const none = git.state === "none";
-  return (
-    <section id="download" className="download">
-      <div className="split">
-        <h2>{release ? `Get AnyGuide ${release.version}` : "Get AnyGuide"}</h2>
-        <p role="status">
-          {release
-            ? `${release.early ? "Test version" : "Newest version"}, released on ${release.date}. For 64-bit Windows.`
-            : none
-              ? `Version ${VERSION} is being finished, so there is no download yet. You can already build it from the source code.`
-              : `Version ${VERSION}, for 64-bit Windows. Every download is on GitHub.`}
-        </p>
-      </div>
-      <div className="files">
-        {release?.setup && (
-          <a className="file first" href={release.setup.url}>
-            <b>Installer</b>
-            <span>Adds AnyGuide to your Start menu. You do not need administrator rights.</span>
-            <em>Download .msi, {release.setup.megabytes} MB</em>
-          </a>
-        )}
-        {release?.portable && (
-          <a className="file" href={release.portable.url}>
-            <b>Standalone</b>
-            <span>Nothing to install. Save it in any folder and double-click it.</span>
-            <em>Download .exe, {release.portable.megabytes} MB</em>
-          </a>
-        )}
-        {!release?.setup && !release?.portable && (
-          <a className="file first" href={none ? REPO : (release?.url ?? `${REPO}/releases`)}>
-            <b>{none ? "Hear about the first version" : "Downloads on GitHub"}</b>
-            <span>
-              {none
-                ? "On GitHub, choose Watch, then Custom, then Releases. You get a message when it is out."
-                : "An installer and a standalone program."}
-            </span>
-            <em>{none ? "Open the repository" : "Open the releases page"}</em>
-          </a>
-        )}
-        <div className="file build">
-          <b>Build it yourself</b>
-          <span>You need Windows, Rust and the Visual Studio C++ Build Tools.</span>
-          <pre tabIndex={0}>
-            <code>{BUILD}</code>
-          </pre>
-          <Copy text={BUILD} label="Copy commands" />
-        </div>
-      </div>
-      {release && (
-        <p className="small">
-          <a href={release.url}>What is new in {release.version}</a>.{" "}
-          {older.length > 0 && (
-            <>
-              Other versions:{" "}
-              {older.slice(0, 4).map((r, i) => (
-                <span key={r.version}>
-                  {i > 0 && ", "}
-                  <a href={r.url}>{r.version}</a>
-                </span>
-              ))}
-              .{" "}
-            </>
-          )}
-          Windows may warn you about an unknown publisher, because the program is not signed yet.
-        </p>
-      )}
-      <p className="early">
-        <b>This is an early version.</b> So far, the built-in AI has been tested only with simulated models. Expect
-        mistakes, and use “Show me how” or “Help me” for anything important.
-      </p>
-    </section>
-  );
-}
-
 export function App() {
   const git = useGitHub();
   const [sight, setSight] = useState(false);
   const release = git.releases[0];
+  const downloads = useRef<HTMLDialogElement>(null);
+  const download = (e: MouseEvent) => {
+    e.preventDefault();
+    downloads.current?.showModal();
+  };
   return (
     <>
       <a className="skip" href="#main">
         Skip to the page
       </a>
-      <Bar sight={sight} setSight={setSight} />
+      <Bar sight={sight} setSight={setSight} download={download} />
       <main id="main" tabIndex={-1}>
         <section className="hero" id="top">
           <Wordmark />
@@ -377,7 +295,7 @@ export function App() {
                 clicking. Free and open source.
               </p>
               <div className="row">
-                <a className="button" href="#download" data-guide="get">
+                <a className="button" href="#download" data-guide="get" onClick={download}>
                   Get AnyGuide
                 </a>
                 <a className="button ghost" href="#try">
@@ -451,7 +369,7 @@ export function App() {
           </div>
           <div id="screens" className="screens">
             <div className="split">
-              <h2>The whole app, from above</h2>
+              <h2>Screens from the app</h2>
               <p>Real screens of AnyGuide, with made-up keys and settings. Pick one to see it in full size.</p>
             </div>
             <Board />
@@ -460,7 +378,7 @@ export function App() {
 
         <section id="ai">
           <div className="split">
-            <h2>Bring any AI, or a free one on your PC</h2>
+            <h2>Choose your AI</h2>
             <p>
               AnyGuide knows {services.length} services by name, and works with any other server that speaks like
               OpenAI’s.
@@ -473,7 +391,7 @@ export function App() {
         <Safety />
 
         <section id="questions" className="questions">
-          <h2>Good to know</h2>
+          <h2>Questions</h2>
           <div className="rows">
             {questions.map((q) => (
               <details key={q.q}>
@@ -488,15 +406,30 @@ export function App() {
         </section>
 
         <Source git={git} />
-        <Download git={git} />
+        <section id="download" className="download">
+          <div className="split">
+            <h2>Get AnyGuide</h2>
+            <div>
+              <p>{release ? `Version ${release.version}, ${release.date}.` : `Version ${VERSION}.`} Free, for Windows.</p>
+              <a className="button" href={`${REPO}/releases`} onClick={download}>
+                Download
+              </a>
+            </div>
+          </div>
+          <p className="early">
+            <b>This is an early version.</b> So far, the built-in AI has been tested only with simulated models. Expect
+            mistakes, and use “Show me how” or “Help me” for anything important.
+          </p>
+        </section>
       </main>
 
       <footer>
-        <p className="foot-big">Never hunt for a button again.</p>
+        <p className="foot-big">
+          Made by <a href={AUTHOR}>Salman Toha</a>
+        </p>
         <div className="foot-row">
           <p>
-            AnyGuide is made by <a href={AUTHOR}>Salman Toha</a>, who also makes{" "}
-            <a href="https://glyph.nratlabs.com/">Glyph</a>, a desktop SSH client.
+            Salman also makes <a href="https://glyph.nratlabs.com/">Glyph</a>, a desktop SSH client.
           </p>
           <nav aria-label="More">
             <a href={REPO}>GitHub</a>
@@ -512,6 +445,7 @@ export function App() {
         </p>
       </footer>
 
+      <Download git={git} window={downloads} />
       <Guide />
       {sight && <Sight />}
     </>
