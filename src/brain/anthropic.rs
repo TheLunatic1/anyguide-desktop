@@ -85,10 +85,19 @@ impl Wire for Anthropic {
         let blocks: Vec<Value> = results
             .iter()
             .map(|r| {
+                let content = match &r.picture {
+                    None => json!(r.text),
+                    Some(picture) => json!([
+                        { "type": "text", "text": r.text },
+                        { "type": "image", "source": {
+                            "type": "base64", "media_type": "image/jpeg", "data": picture,
+                        }},
+                    ]),
+                };
                 json!({
                     "type": "tool_result",
                     "tool_use_id": r.id,
-                    "content": r.text,
+                    "content": content,
                     "is_error": r.failed,
                 })
             })

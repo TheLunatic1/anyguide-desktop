@@ -147,12 +147,25 @@ fn lost_messages(last: (u64, u64), now: (u64, u64)) -> bool {
 
 impl Wire for OpenAi {
     fn add(&self, history: &mut History, results: &[ToolResult]) {
-        let results = results.iter().map(history::tool_message);
-        history.messages.extend(results);
+        let words = results.iter().map(history::tool_message);
+        history.messages.extend(words);
+        // After all results, because these must stay together.
+        for picture in results.iter().filter_map(|r| r.picture.as_ref()) {
+            let url = format!("data:image/jpeg;base64,{picture}");
+            let message = history::picture_message(json!({ "content": [
+                { "type": "text", "text": history::PICTURE },
+                { "type": "image_url", "image_url": { "url": url } },
+            ]}));
+            // Some services refuse words from the person right after a tool.
+            let turn = json!({ "role": "assistant", "content": "I will look at the picture." });
+            history.messages.extend([turn, message]);
+        }
     }
 
     fn ask(&mut self, history: &mut History, stop: &AtomicBool) -> Result<Reply> {
-        if history::trim(&mut history.messages, MAX_RESULTS) {
+        let messages = &mut history.messages;
+        let smaller = history::drop_pictures(messages, 1, history::OLD_PICTURE);
+        if history::trim(messages, MAX_RESULTS) || smaller {
             self.last = None;
         }
         let answer = self.post(history, stop)?;

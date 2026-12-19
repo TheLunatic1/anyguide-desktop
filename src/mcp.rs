@@ -133,12 +133,13 @@ impl Session {
         }
     }
 
-    /// Runs a tool and returns its words. A screenshot's picture is left out.
+    /// Runs a tool and returns only its words.
+    #[cfg(test)]
     pub fn call(&mut self, name: &str, args: &Value) -> Result<String> {
         self.call_with_picture(name, args).map(|reply| reply.text)
     }
 
-    /// The same, with the picture if the tool took one.
+    /// Runs a tool. A screenshot comes with its picture.
     pub fn call_with_picture(&mut self, name: &str, args: &Value) -> Result<pc::Reply> {
         self.stop.check()?;
         if let Some(reply) = self.pc.call(name, args, self.mode, &mut self.stop) {

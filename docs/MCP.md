@@ -308,7 +308,7 @@ These filters look for words, and words can be disguised. They are a help, not a
 
 ### Screen
 
-These three are only for models that can see pictures. The AI inside the AnyGuide app does not get them yet.
+These three are only for models that can see pictures. The AI inside the AnyGuide app gets them too, if its model can see. With Ollama, AnyGuide asks Ollama whether it can. Other services mostly do not say, so if one refuses a picture, AnyGuide goes on without pictures and tells the person.
 
 #### `screenshot`
 

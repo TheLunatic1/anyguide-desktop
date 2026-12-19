@@ -7,6 +7,7 @@
 //! allowed that.
 
 use std::sync::atomic::AtomicBool;
+use std::sync::{Mutex, PoisonError};
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
@@ -14,12 +15,14 @@ use serde_json::{Value, json};
 use super::http::{self, Server};
 use super::trouble::{Failure, Kind};
 use super::{
-    Ai, Conversation, Destination, Event, Format, Model, NO_LOCAL_MODEL, Reply, ToolResult, Wire,
-    anthropic, choose, describe, models, ollama, openai, shorten, unwrap, with_tools, wrap,
+    Ai, Conversation, Destination, EYES, Event, Format, Model, NO_LOCAL_MODEL, Reply, ToolResult,
+    Wire, anthropic, choose, describe, history, models, ollama, openai, shorten, unwrap,
+    with_tools, wrap,
 };
 use crate::act::Mode;
 use crate::config::{self, Config, Provider, Settings};
 use crate::keys::{self, Status, Verdict};
+use crate::pc;
 use crate::services::{self, Group, Service};
 
 /// One service that may work on the task.
@@ -144,6 +147,28 @@ impl Plan {
             leave_pc: settings.leave_pc,
         })
     }
+}
+
+/// The models that refused a picture, by place and name. Most services do not
+/// say beforehand. Kept until AnyGuide is closed, so that the person is not
+/// asked for a picture again that nobody can look at.
+static BLIND: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+
+fn blind() -> std::sync::MutexGuard<'static, Vec<(String, String)>> {
+    BLIND.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+const UNSEEN: &str = "[You cannot see pictures, so this one was not shown to you. Use read_window \
+or ask the person what they see.]";
+
+/// Whether a picture in the question may be why it failed.
+fn may_be_the_picture(failure: &Failure) -> bool {
+    let about = failure.message.to_lowercase();
+    let says_so = ["image", "vision", "multimodal", "modalit"]
+        .iter()
+        .any(|word| about.contains(word));
+    let refused = matches!(failure.status, Some(400 | 404 | 413 | 415 | 422));
+    refused || (says_so && failure.status.is_some())
 }
 
 /// Which service, with which of its keys.
@@ -293,7 +318,7 @@ impl<'a> Relay<'a> {
             }
             (model, _) => model.to_owned(),
         };
-        let mut context = None;
+        let (mut context, mut sees) = (None, true);
         let mut goes = match route.is_local() && !route.service.passes_on() {
             true => Destination::Unknown,
             false => Destination::Elsewhere,
@@ -311,6 +336,7 @@ impl<'a> Relay<'a> {
                 );
             }
             context = Some(ollama.context(&model, &details));
+            sees = ollama::can_see(&details);
             if goes == Destination::Unknown {
                 goes = match ollama::has_online_name(&model) || ollama::runs_online(&details) {
                     true => Destination::Elsewhere,
@@ -347,7 +373,14 @@ impl<'a> Relay<'a> {
         let history = &mut self.talk.history;
         history.context = history.context.or(context);
         let server = ollama.map_or(server, ollama::Found::into_server);
-        let (system, tools) = (&self.system, &self.tools);
+        sees &= !blind().contains(&(route.place.clone(), model.clone()));
+        let (mut system, mut tools) = (self.system.clone(), self.tools.clone());
+        if sees {
+            system = format!("{system}\n\n{EYES}");
+        } else if let Some(tools) = tools.as_array_mut() {
+            tools.retain(|tool| !pc::NEED_EYES.iter().any(|name| tool["name"] == *name));
+        }
+        let (system, tools) = (&system, &tools);
         Ok(match format {
             Format::Anthropic => Box::new(anthropic::Anthropic::new(server, &model, system, tools)),
             Format::OpenAi => {
@@ -422,6 +455,28 @@ impl<'a> Relay<'a> {
         }
         self.now = Some(turn);
         Ok(())
+    }
+
+    /// Takes the pictures out of the conversation if one may be why the AI
+    /// refused it. Returns the model if it now counts as one that cannot see.
+    fn look_away(&mut self, failure: &Failure) -> Option<Option<(String, String)>> {
+        let ai = self.talk.ai.as_ref()?;
+        // Those models can all see, and their signed thinking must stay valid.
+        if ai.format == Format::Anthropic || !may_be_the_picture(failure) {
+            return None;
+        }
+        let model = (ai.place.clone(), ai.model.clone());
+        if !history::drop_pictures(&mut self.talk.history.messages, 0, UNSEEN) {
+            return None;
+        }
+        // It gets other tools and rules now.
+        self.wire = None;
+        // Too much at once says nothing about its eyes.
+        if failure.kind == Kind::TooLong {
+            return Some(None);
+        }
+        blind().push(model.clone());
+        Some(Some(model))
     }
 
     /// Decides what to do after a failure. An error means: give up.
@@ -513,6 +568,7 @@ impl Model for Relay<'_> {
         }
         let mut tried = Tried::default();
         let mut was_empty = false;
+        let mut suspect = None;
         loop {
             let error = match self.attempt(stop, on_event) {
                 // Some models send nothing now and then.
@@ -524,6 +580,12 @@ impl Model for Relay<'_> {
                     continue;
                 }
                 Ok(reply) => {
+                    if let Some((_, model)) = suspect.take() {
+                        on_event(Event::Said(format!(
+                            "The AI model {model} cannot look at pictures, so I go on without \
+                             them. You can choose one that can see in the settings."
+                        )));
+                    }
                     if self.served != self.now {
                         self.served = self.now;
                         self.note(Verdict::Served, on_event);
@@ -538,6 +600,13 @@ impl Model for Relay<'_> {
             };
             // Stop, or something that only the person can change.
             let failure = error.downcast::<Failure>()?;
+            if let Some(model) = suspect.take() {
+                // It failed without the picture too, so that was not the reason.
+                blind().retain(|blind| *blind != model);
+            } else if let Some(model) = self.look_away(&failure) {
+                suspect = model;
+                continue;
+            }
             self.recover(failure, &mut tried, stop, on_event)?;
         }
     }
@@ -548,9 +617,14 @@ impl Model for Relay<'_> {
         for result in results.iter().filter(|r| !r.skipped) {
             let call = self.calls.iter().find(|(id, _)| *id == result.id);
             let what = call.map_or(result.name.clone(), |(_, what)| what.clone());
+            let text = match result.picture {
+                // The picture itself is not passed on to another AI.
+                Some(_) => "a picture was taken; to see it, take a new one",
+                None => unwrap(&result.text),
+            };
             self.talk.notes.push(Note::Step {
                 what,
-                result: unwrap(&result.text).into(),
+                result: text.into(),
                 failed: result.failed,
             });
         }

@@ -89,6 +89,13 @@ pub fn can_use_tools(details: &Value) -> bool {
     list.is_none_or(|list| list.iter().any(|c| c == "tools"))
 }
 
+/// Older versions do not say. A model that cannot see would make something up,
+/// so then it gets no pictures.
+pub fn can_see(details: &Value) -> bool {
+    let list = details["capabilities"].as_array();
+    list.is_some_and(|list| list.iter().any(|c| c == "vision"))
+}
+
 pub struct Ollama {
     server: Server,
     /// Everything except the conversation and the context size.
@@ -116,6 +123,7 @@ impl Ollama {
         let context = *history.context.get_or_insert(CONTEXT);
         // A token is about 3 bytes, in English and in other scripts. Half the
         // space goes to results; the rest is for everything else and thinking.
+        history::drop_pictures(&mut history.messages, 1, history::OLD_PICTURE);
         history::trim(&mut history.messages, context as usize * 3 / 2);
         let mut body = self.request.clone();
         body["messages"] = history::with_system(&self.system, &history.messages);
@@ -170,6 +178,11 @@ impl Wire for Ollama {
             let mut message = history::tool_message(r);
             message["tool_name"] = r.name.clone().into();
             message
+        }));
+        let pictures = results.iter().filter_map(|r| r.picture.as_ref());
+        history.messages.extend(pictures.map(|picture| {
+            let message = json!({ "content": history::PICTURE, "images": [picture] });
+            history::picture_message(message)
         }));
     }
 

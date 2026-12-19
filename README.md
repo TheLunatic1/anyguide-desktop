@@ -60,6 +60,7 @@ AnyGuide always starts in "Show me how".
 - See which windows are open, and open an app from your Start menu.
 - Read the buttons, menus, fields, tabs and lists in a window. It uses Windows UI Automation, the same system that screen readers use.
 - Read the text in apps that draw their own buttons. It takes a picture of that one window and uses the text recognition built into Windows.
+- Look at a picture of a window or the screen, if your AI can see pictures and you say yes. This helps with drawings, icons without a name and how something looks.
 - Put a glow and a short message around one thing, and notice when you click it.
 - If you allow it: click, right-click, double-click, type, press keys and scroll.
 - Work with the rest of your PC: list and find files, read and write text files, move, copy and delete (to the Recycle Bin), open files and web pages, close apps, use the clipboard, and run a PowerShell command.
@@ -145,7 +146,7 @@ AnyGuide has no account and no tracking. It connects only to the AI you choose.
 
 ### What the AI gets
 
-While AnyGuide works, it can read the windows you have open: their titles, the names of buttons, files, messages and tabs, and sometimes all the text in a picture of a window. It can also look at the names of your files and folders and of running programs, and read text files as the safety rules allow. Pictures are never saved, and the built-in AI is not sent pictures. The text, your request and the conversation go to your AI:
+While AnyGuide works, it can read the windows you have open: their titles, the names of buttons, files, messages and tabs, and sometimes all the text in a picture of a window. It can also look at the names of your files and folders and of running programs, and read text files as the safety rules allow. If your AI can see pictures, it can also ask to look at a window or the whole screen. AnyGuide asks you every time, in every mode, and the picture goes to your AI only if you say yes. It shows everything that is visible there, so close private things first. Pictures are never saved. What AnyGuide reads, your request and the conversation go to your AI:
 
 - **A model on this PC:** the text stays on your PC. Ollama also offers models that run online. AnyGuide checks the model you chose, and the settings screen tells you if what it reads stays on this PC, goes over the internet, or if AnyGuide cannot tell. AnyGuide never picks an online model by itself.
 - **FreeLLMAPI:** it runs on this PC, but sends the text on to online services.

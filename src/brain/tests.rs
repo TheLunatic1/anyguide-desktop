@@ -65,7 +65,7 @@ fn play(
     let (mut events, mut used) = (Vec::new(), Vec::new());
     let mut call = |name: &str, _: &Value| {
         used.push(name.to_owned());
-        tool()
+        tool().map(pc::Reply::from)
     };
     let answer = work(model, &mut call, stop, &mut |e| events.push(e));
     let answer = answer.unwrap().unwrap_or("declined".into());
@@ -1282,4 +1282,129 @@ fn tools_are_described_in_a_way_that_every_service_accepts() {
             assert!(found.is_empty(), "{} uses {found:?}", tool["name"]);
         }
     }
+}
+
+/// Works on a goal where every tool answers with a picture. Returns the answer
+/// and what the person was told.
+fn look(format: Format, base: &str) -> (Result<Option<String>>, String) {
+    let config = Config {
+        provider: format.provider(),
+        ..at(base, "demo-model")
+    };
+    let route = Route {
+        test: Some((base.into(), Some("test-key".into()))),
+        ..Route::new(&config).unwrap()
+    };
+    let plan = Plan {
+        routes: vec![route],
+        leave_pc: false,
+    };
+    let mut talk = Conversation::default();
+    let goal = json!({ "role": "user", "content": "What is this?" });
+    talk.history.messages.push(goal);
+    let tools = mcp::tools(Mode::Teach);
+    let mut relay = Relay::new(&mut talk, plan, "Rules".into(), tools, Mode::Teach);
+    let mut said = String::new();
+    let mut taken = 0;
+    let mut tool = |_: &str, _: &Value| {
+        taken += 1;
+        Ok(pc::Reply {
+            text: "A picture".into(),
+            picture: Some(vec![taken; 3]),
+        })
+    };
+    let answer = work(&mut relay, &mut tool, &AtomicBool::new(false), &mut |e| {
+        if let Event::Said(text) = e {
+            said += &text;
+        }
+    });
+    (answer, said)
+}
+
+fn offers_pictures(request: &Value) -> bool {
+    request["tools"].to_string().contains("\"screenshot\"")
+        && request.to_string().contains("look at the screen")
+}
+
+#[test]
+fn a_model_that_can_see_gets_the_newest_picture() {
+    let seeing = json!({ "demo-model": { "capabilities": ["tools", "vision"] } });
+    let ollama = json!({ "ps": { "models": [] }, "show": seeing });
+    let first = pc::base64(&[1; 3]);
+    let second = pc::base64(&[2; 3]);
+    for format in ALL {
+        let replies = vec![
+            reply(format, "", &["a"]),
+            reply(format, "", &["b"]),
+            reply(format, "A cat.", &[]),
+        ];
+        let (base, requests) = match format {
+            Format::Ollama => serve_with(Some(ollama.clone()), replies),
+            _ => format.serve(replies),
+        };
+        let (answer, _) = look(format, &base);
+        assert_eq!(answer.unwrap().unwrap(), "A cat.");
+        let sent: Vec<Value> = requests.try_iter().map(|r| r.1).collect();
+        assert_eq!(sent.len(), 3, "{format:?}");
+        for request in &sent {
+            assert_valid(request);
+            assert!(offers_pictures(request), "{format:?}");
+        }
+        let messages = sent[1]["messages"].to_string();
+        let written = match format {
+            Format::Anthropic => format!("\"data\":\"{first}\""),
+            Format::OpenAi => format!("\"url\":\"data:image/jpeg;base64,{first}\""),
+            Format::Ollama => format!("\"images\":[\"{first}\"]"),
+        };
+        assert!(messages.contains(&written), "{messages}");
+        let messages = sent[2]["messages"].to_string();
+        assert!(messages.contains(&second));
+        // Anthropic removes old ones by itself.
+        assert_eq!(messages.contains(&first), format == Format::Anthropic);
+    }
+}
+
+#[test]
+fn a_model_that_refuses_pictures_goes_on_without_them() {
+    let format = Format::OpenAi;
+    let (base, requests) = serve(vec![
+        reply(format, "", &["a"]),
+        no(400, "this model does not support image input"),
+        reply(format, "Reading instead.", &[]),
+        reply(format, "Again.", &[]),
+    ]);
+    let (answer, said) = look(format, &base);
+    assert_eq!(answer.unwrap().unwrap(), "Reading instead.");
+    assert!(said.contains("cannot look at pictures"), "{said}");
+    let sent: Vec<Value> = requests.try_iter().map(|r| r.1).collect();
+    assert!(offers_pictures(&sent[0]) && !offers_pictures(&sent[2]));
+    assert!(!sent[2].to_string().contains("image_url"));
+    assert_valid(&sent[2]);
+
+    // The next task does not ask the person for a picture in vain.
+    look(format, &base).0.unwrap();
+    assert!(!offers_pictures(&requests.recv().unwrap().1));
+}
+
+#[test]
+fn another_problem_is_not_blamed_on_the_picture() {
+    let format = Format::OpenAi;
+    let (base, requests) = serve(vec![
+        reply(format, "", &["a"]),
+        no(400, "bad"),
+        no(400, "bad"),
+        reply(format, "Hello.", &[]),
+    ]);
+    let (answer, said) = look(format, &base);
+    assert!(answer.is_err() && said.is_empty(), "{said}");
+    assert_eq!(requests.try_iter().count(), 3);
+    look(format, &base).0.unwrap();
+    assert!(offers_pictures(&requests.recv().unwrap().1));
+}
+
+#[test]
+fn a_local_model_without_eyes_is_not_offered_pictures() {
+    let (base, requests) = Format::Ollama.serve(vec![reply(Format::Ollama, "Hi.", &[])]);
+    look(Format::Ollama, &base).0.unwrap();
+    assert!(!offers_pictures(&requests.recv().unwrap().1));
 }

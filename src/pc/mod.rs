@@ -310,9 +310,11 @@ impl Pc {
     fn screenshot(&mut self, args: &Value, stop: &mut Stop) -> Result<Reply> {
         let window = args["window"].as_str().filter(|w| !w.trim().is_empty());
         let question = match window {
-            Some(window) => format!("take a picture of the window \"{window}\""),
+            Some(window) => {
+                format!("take a picture of the window \"{window}\" and show it to the AI")
+            }
             None => format!(
-                "take a picture of everything on screen {}",
+                "take a picture of everything on screen {} and show it to the AI",
                 args["screen"].as_u64().unwrap_or(1)
             ),
         };

@@ -19,6 +19,36 @@ pub fn tool_message(result: &ToolResult) -> Value {
     json!({ "role": "tool", "tool_call_id": result.id, "content": content })
 }
 
+/// Shows a picture in the formats where a tool can only answer with words: as
+/// something the person sent. `picture` is how the format writes it down.
+pub fn picture_message(mut picture: Value) -> Value {
+    picture["role"] = "user".into();
+    picture
+}
+
+pub const PICTURE: &str = "The picture that the tool took:";
+
+fn has_picture(message: &Value) -> bool {
+    let parts = message["content"].as_array();
+    let part = parts.is_some_and(|parts| parts.iter().any(|part| part["type"] == "image_url"));
+    part || message["images"].is_array()
+}
+
+/// Takes out pictures, which are large and soon show an old state. Leaves the
+/// newest `keep`, and `instead` in the place of the others. Returns whether
+/// there were any.
+pub fn drop_pictures(messages: &mut [Value], keep: usize, instead: &str) -> bool {
+    let pictures = messages.iter_mut().filter(|m| has_picture(m));
+    let mut dropped = false;
+    for message in pictures.rev().skip(keep) {
+        *message = json!({ "role": "user", "content": instead });
+        dropped = true;
+    }
+    dropped
+}
+
+pub const OLD_PICTURE: &str = "[old picture removed; take a new one if you need it]";
+
 pub fn with_system(system: &Value, messages: &[Value]) -> Value {
     [system].into_iter().chain(messages).cloned().collect()
 }
@@ -131,6 +161,24 @@ mod tests {
         assert_eq!(messages[4], result);
         assert!(!trim(&mut messages, 100), "the newest one always stays");
         assert_eq!(messages[4], result);
+    }
+
+    #[test]
+    fn only_the_newest_picture_stays() {
+        let open_ai = |data: &str| {
+            let image = json!({ "type": "image_url", "image_url": { "url": data } });
+            json!({ "role": "user", "content": [{ "type": "text", "text": PICTURE }, image] })
+        };
+        let ollama = json!({ "role": "user", "content": PICTURE, "images": ["b"] });
+        let words = json!({ "role": "user", "content": "goal" });
+        let mut messages = vec![words.clone(), open_ai("a"), ollama.clone(), open_ai("c")];
+        assert!(drop_pictures(&mut messages, 1, OLD_PICTURE));
+        assert_eq!((&messages[0], &messages[3]), (&words, &open_ai("c")));
+        for old in &messages[1..3] {
+            assert_eq!(*old, json!({ "role": "user", "content": OLD_PICTURE }));
+        }
+        assert!(!drop_pictures(&mut messages, 1, OLD_PICTURE));
+        assert!(drop_pictures(&mut messages, 0, OLD_PICTURE));
     }
 
     #[test]
