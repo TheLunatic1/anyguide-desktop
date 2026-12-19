@@ -1,5 +1,5 @@
 import { type RefObject, useEffect, useState, useSyncExternalStore } from "react";
-import { type File, type GitHub, REPO, type Release, VERSION } from "../github";
+import { BUILT, type File, type GitHub, REPO, type Release, VERSION } from "../github";
 import { Copy } from "./Copy";
 
 type System = "windows" | "macos" | "linux";
@@ -28,7 +28,7 @@ function Item({ file, name, text, first }: { file: File; name: string; text: str
         <p>{text}</p>
       </div>
       <a className={first ? "button" : "button ghost"} href={file.url}>
-        Download {file.megabytes} MB
+        Download{file.megabytes && ` ${file.megabytes} MB`}
       </a>
     </li>
   );
@@ -60,15 +60,15 @@ function Older({ releases }: { releases: Release[] }) {
 }
 
 function Windows({ git }: { git: GitHub }) {
-  const [release, ...older] = git.releases;
+  const [release, ...older] = git.state === "failed" ? [BUILT] : git.releases;
   const ready = release?.setup || release?.portable;
   return (
     <>
       <h3>{ready ? `AnyGuide ${release.version}` : `AnyGuide ${VERSION}`}</h3>
       <p role="status">
-        {ready && `${release.early ? "Test version" : "Newest version"}, ${release.date}. For 64-bit Windows.`}
+        {ready && release.date && `${release.early ? "Test version" : "Newest version"}, ${release.date}. For 64-bit Windows.`}
+        {ready && !release.date && "For 64-bit Windows."}
         {!ready && git.state === "loading" && "Looking for the newest version…"}
-        {!ready && git.state === "failed" && "The list of files could not be loaded. Check your connection and open this page again."}
         {!ready && (git.state === "none" || git.state === "found") &&
           "The first version is not out yet. The installer and the standalone program will be here when it is."}
       </p>
@@ -90,7 +90,7 @@ function Windows({ git }: { git: GitHub }) {
       )}
       {git.state === "failed" && (
         <p className="small">
-          You can also find the files <a href={`${REPO}/releases`}>on GitHub</a>.
+          Other versions are <a href={`${REPO}/releases`}>on GitHub</a>.
         </p>
       )}
       <Older releases={older} />

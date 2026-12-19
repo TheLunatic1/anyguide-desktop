@@ -14,7 +14,7 @@ You need Node.js 22.12 or newer.
 
 ## What updates itself
 
-- **The newest version, its date and the download links** come from GitHub Releases each time someone opens the page. After you publish a release, nothing here needs to change. Files must end in `-setup.msi` and `-portable.exe`, as the release workflow names them. They appear in the download window, which opens with the visitor's own system first. A link to the site that ends in `#download` opens it too.
+- **The newest version, its date and the download links** come from GitHub Releases each time someone opens the page. After you publish a release, nothing here needs to change. Files must end in `-setup.msi` and `-portable.exe`, as the release workflow names them. They appear in the download window, which opens with the visitor's own system first. A link to the site that ends in `#download` opens it too. If GitHub does not answer, the window offers the files of the version in `Cargo.toml`.
 - **The version shown before there is a release** comes from `Cargo.toml`.
 - Stars and the date of the last change come from GitHub too.
 

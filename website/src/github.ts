@@ -8,7 +8,8 @@ const KEEP_FOR = 10 * 60 * 1000;
 
 export interface File {
   url: string;
-  megabytes: string;
+  /** Not known if GitHub did not answer. */
+  megabytes?: string;
 }
 
 export interface Release {
@@ -67,6 +68,24 @@ async function ask(): Promise<GitHub> {
     changed: repo?.pushed_at && day(repo.pushed_at),
   };
 }
+
+const direct = (ending: string): File => ({
+  url: `${REPO}/releases/download/v${VERSION}/AnyGuide-${VERSION}${ending}`,
+});
+
+/**
+ * The files of the version this site was built with. GitHub answers only 60
+ * questions an hour from one address, which many people can share, but its
+ * downloads have no such limit.
+ */
+export const BUILT: Release = {
+  version: VERSION,
+  date: "",
+  url: `${REPO}/releases/tag/v${VERSION}`,
+  early: false,
+  setup: direct("-setup.msi"),
+  portable: direct("-portable.exe"),
+};
 
 let asked: Promise<GitHub> | undefined;
 
