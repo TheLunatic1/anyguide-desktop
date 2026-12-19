@@ -2,6 +2,8 @@
 //! API keys are kept only in Windows Credential Manager.
 
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -222,7 +224,7 @@ pub fn key_places() -> Result<Vec<String>> {
 /// Saves one key for one place. An empty key removes it.
 pub fn write_key(place: &str, id: u32, key: &str) -> Result<()> {
     write_secret(&entry(place, id), key)?;
-    if !is_preview() {
+    if !is_preview() && !cfg!(test) {
         write_secret(KEY_WITHOUT_SERVER, "")?;
     }
     Ok(())
@@ -286,6 +288,7 @@ impl Drop for TestPlace {
 
 /// Entries whose name starts like this. The secrets are not looked at.
 fn secret_names(start: &str) -> Result<Vec<String>> {
+    let _held = VAULT.lock().unwrap_or_else(PoisonError::into_inner);
     let (mut count, mut found) = (0, std::ptr::null_mut());
     let filter = HSTRING::from(format!("{start}*"));
     match unsafe { CredEnumerateW(&filter, None, &mut count, &mut found) } {
@@ -302,17 +305,18 @@ fn secret_names(start: &str) -> Result<Vec<String>> {
     }
 }
 
+/// Held during every request to Windows Credential Manager. When it gets
+/// several at once, even only to read, a key that was just saved can be lost
+/// and one that was just removed can come back.
+static VAULT: Mutex<()> = Mutex::new(());
+
 fn write_secret(target: &str, secret: &str) -> Result<()> {
+    let _held = VAULT.lock().unwrap_or_else(PoisonError::into_inner);
     let secret = secret.trim();
-    let target = HSTRING::from(target);
     if secret.is_empty() {
-        return match unsafe { CredDeleteW(&target, CRED_TYPE_GENERIC, None) } {
-            Err(e) if e.code() != ERROR_NOT_FOUND.to_hresult() => {
-                Err(e).context("the API key could not be removed")
-            }
-            _ => Ok(()),
-        };
+        return remove_secret(target);
     }
+    let target = HSTRING::from(target);
     // Keys travel in an HTTP header, so anything else is a copying mistake.
     if !secret.bytes().all(|b| b.is_ascii_graphic()) {
         bail!("that does not look like an API key; copy it again");
@@ -330,7 +334,22 @@ fn write_secret(target: &str, secret: &str) -> Result<()> {
     unsafe { CredWriteW(&credential, 0) }.context("Windows could not save the API key")
 }
 
+/// Another program may be saving something at the same moment, so this looks
+/// again before it says that the key is gone.
+fn remove_secret(target: &str) -> Result<()> {
+    let name = HSTRING::from(target);
+    for _ in 0..5 {
+        match unsafe { CredDeleteW(&name, CRED_TYPE_GENERIC, None) } {
+            Err(e) if e.code() == ERROR_NOT_FOUND.to_hresult() => return Ok(()),
+            result => result.context("the API key could not be removed")?,
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    bail!("Windows keeps bringing this API key back; try to remove it again")
+}
+
 fn read_secret(target: &str) -> Result<Option<String>> {
+    let _held = VAULT.lock().unwrap_or_else(PoisonError::into_inner);
     let mut found: *mut CREDENTIALW = std::ptr::null_mut();
     let target = HSTRING::from(target);
     match unsafe { CredReadW(&target, CRED_TYPE_GENERIC, None, &mut found) } {
@@ -495,5 +514,24 @@ mod tests {
     fn a_rejected_key_is_not_repeated_in_the_error() {
         let error = write_secret("AnyGuide/test-bad", "se cret").unwrap_err();
         assert!(!format!("{error:#}").contains("cret"));
+    }
+
+    /// Fails now and then if Windows gets several requests at once.
+    #[test]
+    fn keys_are_neither_lost_nor_brought_back_while_others_change() {
+        let name = |n: u32| format!("AnyGuide-test/busy-{n}");
+        std::thread::scope(|scope| {
+            for n in 0..6 {
+                scope.spawn(move || {
+                    for _ in 0..15 + n * 2 {
+                        write_secret(&name(n), "demo").unwrap();
+                        let saved = read_secret(&name(n)).unwrap();
+                        assert_eq!(saved.as_deref(), Some("demo"));
+                        write_secret(&name(n), "").unwrap();
+                    }
+                });
+            }
+        });
+        assert_eq!(secret_names("AnyGuide-test/busy-").unwrap(), [""; 0]);
     }
 }

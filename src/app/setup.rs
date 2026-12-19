@@ -70,11 +70,15 @@ impl App {
             rows.push(setting(c, "Shortcut", keys(c, &parts)));
         }
 
-        rows.push(self.connect_row(c, cx));
+        // At the top, because the list of services fills the rest of the window.
+        let connect = Button::new("connect")
+            .outline()
+            .label("Connect AI apps (MCP)")
+            .on_click(cx.listener(|app, _, _, cx| app.show(Screen::Connect, cx)));
         div()
             .flex()
             .flex_col()
-            .child(self.head("Settings", Screen::Home, None, c, cx))
+            .child(self.head("Settings", Screen::Home, Some(connect), c, cx))
             .child(body(c).children(rows))
             .child(div().px(px(22.)).pt(px(8.)).pb(px(16.)).child(said(
                 "privacy",
@@ -82,28 +86,6 @@ impl App {
                 quiet(c),
             )))
             .into_any_element()
-    }
-
-    fn connect_row(&self, c: Colors, cx: &Context<Self>) -> AnyElement {
-        let about = "Let AI apps such as VS Code or Cursor use AnyGuide (MCP).";
-        let row = div()
-            .flex()
-            .items_center()
-            .gap(px(12.))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .child(said("connect-about", about, quiet(c))),
-            )
-            .child(
-                Button::new("connect")
-                    .outline()
-                    .label("Connect")
-                    .accessibility_label("Connect AI apps")
-                    .on_click(cx.listener(|app, _, _, cx| app.show(Screen::Connect, cx))),
-            );
-        setting(c, "AI apps", row.into_any_element())
     }
 
     pub(super) fn settings_foot(&self, c: Colors, cx: &Context<Self>) -> AnyElement {
