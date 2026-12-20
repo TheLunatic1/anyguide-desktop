@@ -4,7 +4,10 @@ export const REPO = "https://github.com/TheLunatic1/anyguide-desktop";
 export const VERSION = __VERSION__;
 const API = "https://api.github.com/repos/TheLunatic1/anyguide-desktop";
 const KEPT = "anyguide-github";
-const KEEP_FOR = 10 * 60 * 1000;
+/** All tabs share one answer for this long, because of GitHub's hourly limit. */
+const KEEP_FOR = 30 * 60 * 1000;
+/** If GitHub does not answer, an older answer still helps for this long. */
+const USE_FOR = 24 * 60 * 60 * 1000;
 
 export interface File {
   url: string;
@@ -91,15 +94,24 @@ let asked: Promise<GitHub> | undefined;
 
 function once(): Promise<GitHub> {
   asked ??= (async () => {
+    let kept: { at: number; site: string; data: GitHub } | null = null;
     try {
-      const kept = JSON.parse(sessionStorage.getItem(KEPT) ?? "null");
-      if (kept && Date.now() - kept.at < KEEP_FOR) return kept.data as GitHub;
+      kept = JSON.parse(localStorage.getItem(KEPT) ?? "null");
     } catch {
       // Nothing kept, or the browser does not allow it.
     }
-    const data = await ask();
+    // An answer from before this version of the site may miss its release.
+    const age = kept?.site === VERSION ? Date.now() - kept.at : Infinity;
+    if (kept && age < KEEP_FOR) return kept.data;
+    let data: GitHub;
     try {
-      sessionStorage.setItem(KEPT, JSON.stringify({ at: Date.now(), data }));
+      data = await ask();
+    } catch (error) {
+      if (kept && age < USE_FOR) return kept.data;
+      throw error;
+    }
+    try {
+      localStorage.setItem(KEPT, JSON.stringify({ at: Date.now(), site: VERSION, data }));
     } catch {
       // Not keeping it only means asking again.
     }
